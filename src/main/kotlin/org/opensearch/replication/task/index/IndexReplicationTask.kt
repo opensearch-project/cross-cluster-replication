@@ -168,7 +168,7 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
         val blockListedSettings :Set<String> = blSettings.stream().map { k -> k.key }.collect(Collectors.toSet())
 
         const val SLEEP_TIME_BETWEEN_POLL_MS = 5000L
-        // Leaves room for the index delete inside cleanup's 60s budget.
+        // Caps lease removal at 20s of cleanup's 60s timeout so the index delete still runs.
         const val CANCEL_RESTORE_LEASE_TIMEOUT_MS = 20000L
         const val AUTOPAUSED_REASON_PREFIX = "AutoPaused: "
         const val TASK_CANCELLATION_REASON = AUTOPAUSED_REASON_PREFIX + "Index replication task was cancelled by user"

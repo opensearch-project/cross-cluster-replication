@@ -141,7 +141,7 @@ data class FailedState(val failedShards: Map<ShardId, PersistentTask<ShardReplic
         // errorMsg was added to the FailedState wire format by the CCR bulk feature.
         // Read it only if the sending node's version wrote it (3.7+).
         if (inp.version.onOrAfter(Version.V_3_7_0)) inp.readString() else "",
-        if (inp.version.onOrAfter(Version.V_3_10_0)) inp.readBoolean() else false)
+        if (inp.version.onOrAfter(Version.V_3_11_0)) inp.readBoolean() else false)
 
     override fun writeTo(out: StreamOutput) {
         super.writeTo(out)
@@ -151,7 +151,7 @@ data class FailedState(val failedShards: Map<ShardId, PersistentTask<ShardReplic
         if (out.version.onOrAfter(Version.V_3_7_0)) {
             out.writeString(errorMsg)
         }
-        if (out.version.onOrAfter(Version.V_3_10_0)) {
+        if (out.version.onOrAfter(Version.V_3_11_0)) {
             out.writeBoolean(duringRestore)
         }
     }
