@@ -460,27 +460,38 @@ abstract class MultiClusterRestTestCase : OpenSearchTestCase() {
         val indicesResponse = testCluster.lowLevelClient.performRequest((Request("GET","/_cat/indices/*,-.*?format=json&pretty")))
         val indicesResponseEntity = EntityUtils.toString(indicesResponse.entity)
         var parser = XContentType.JSON.xContent().createParser(NamedXContentRegistry.EMPTY, DeprecationHandler.THROW_UNSUPPORTED_OPERATION, indicesResponseEntity)
-        parser.list().forEach{ item->
+        val names = parser.list().map { item->
             val str = item.toString()
             val map = str.subSequence(1,str.length-1).split(",").associate {
                 val (key, value) = it.trim().split("=")
                 key to value
             }
-            val ind = map.get("index")
+            map.get("index").toString()
+        }.toMutableSet()
+        // A failed bootstrap deletes the follower index but keeps its replication state until _stop.
+        names.addAll(replicatedIndexNames(testCluster))
+        names.forEach { ind ->
             try {
-                val stopRequest = Request("POST","/_plugins/_replication/" + ind.toString() + "/_stop")
+                val stopRequest = Request("POST","/_plugins/_replication/" + ind + "/_stop")
                 stopRequest.setJsonEntity("{}")
                 stopRequest.setOptions(RequestOptions.DEFAULT)
-                val response=testCluster.lowLevelClient.performRequest(stopRequest)
+                testCluster.lowLevelClient.performRequest(stopRequest)
             }
             catch (e:ResponseException){
-                // 400 = index not being replicated, 500 = internal error (e.g., missing synonym files)
-                // Both are acceptable during cleanup - we just want to ensure indices can be deleted
-                if(e.response.statusLine.statusCode != 400 && e.response.statusLine.statusCode != 500) {
+                // 400 = index not being replicated, 404 = index already gone, 500 = internal error
+                // (e.g., missing synonym files). All are acceptable during cleanup.
+                if(e.response.statusLine.statusCode !in setOf(400, 404, 500)) {
                     throw e
                 }
             }
         }
+    }
+
+    private fun replicatedIndexNames(testCluster: TestCluster): Set<String> {
+        val metadata = OpenSearchRestTestCase.entityAsMap(testCluster.lowLevelClient.performRequest(
+            Request("GET", "/_cluster/state/metadata")))["metadata"] as? Map<*, *>
+        val details = (metadata?.get("replication_metadata") as? Map<*, *>)?.get("replication_details") as? Map<*, *>
+        return details?.keys?.map { it.toString() }?.toSet() ?: emptySet()
     }
     protected fun wipeIndicesFromCluster(testCluster: TestCluster) {
         stopAllReplicationJobs(testCluster)
