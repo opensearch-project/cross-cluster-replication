@@ -103,6 +103,7 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         var restoreFails = false
         var primaryRecovering = false
         var leaderUnreachable = false
+        var followerIndexMissing = false
 
         // Recorded by NoOpClient so cleanup()'s effects can be asserted.
         val deletedIndices :MutableList<String> = mutableListOf()
@@ -536,6 +537,15 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         assertThat(removedRetentionLeases).isEqualTo(0)
     }
 
+    /** The restore can fail before the follower index exists; cleanup() must still complete. */
+    fun testCancelRestoreToleratesMissingFollowerIndex() = runBlocking {
+        val replicationTask = newTask()
+        followerIndexMissing = true
+        runFailedTaskThenCleanup(FailedState(emptyMap(), "restore failed", duringRestore = true), task = replicationTask)
+        assertThat(cleanupActions).containsExactly("lease", "delete")
+        assertThat(deletedIndices).isEmpty()
+    }
+
     /** A new task for the index on this node (a retried _start) is not ours; its restore must survive. */
     fun testCleanupKeepsRestoreOfNewTaskOnSameNode() = runBlocking {
         runFailedTaskThenCleanup(FailedState(emptyMap(), "restore failed", duringRestore = true),
@@ -680,7 +690,7 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         val state = FailedState(emptyMap(), "restore failed", duringRestore = true)
 
         assertThat(wireRoundTrip(state, Version.CURRENT)).isEqualTo(state)
-        assertThat((wireRoundTrip(state, Version.V_3_9_0) as FailedState).duringRestore)
+        assertThat((wireRoundTrip(state, Version.V_3_10_1) as FailedState).duringRestore)
                 .`as`("older nodes neither send nor read the field")
                 .isFalse()
 
@@ -831,6 +841,7 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         restoreFails = false
         primaryRecovering = false
         leaderUnreachable = false
+        followerIndexMissing = false
         removedRetentionLeases = 0
         var threadPool = TestThreadPool("IndexReplicationTask")
         //Hack Alert : Though it is meant to force rejection , this is to make overallTaskScope not null

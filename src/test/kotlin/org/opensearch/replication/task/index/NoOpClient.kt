@@ -41,6 +41,7 @@ import org.opensearch.common.settings.Settings
 import org.opensearch.core.xcontent.ToXContent
 import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.core.index.Index
+import org.opensearch.index.IndexNotFoundException
 import org.opensearch.index.get.GetResult
 import org.opensearch.index.seqno.RetentionLeaseActions
 import org.opensearch.core.index.shard.ShardId
@@ -154,8 +155,12 @@ open class NoOpClient(testName :String) : NoOpNodeClient(testName) {
             listener.onResponse(replicationStoreResponse as Response)
         } else if (action == DeleteIndexAction.INSTANCE) {
             // cancelRestore() removing a partial restore
-            IndexReplicationTaskTests.deletedIndices.addAll((request as DeleteIndexRequest).indices())
             IndexReplicationTaskTests.cleanupActions.add("delete")
+            if (IndexReplicationTaskTests.followerIndexMissing) {
+                listener.onFailure(IndexNotFoundException(IndexReplicationTaskTests.followerIndex))
+                return
+            }
+            IndexReplicationTaskTests.deletedIndices.addAll((request as DeleteIndexRequest).indices())
             listener.onResponse(AcknowledgedResponse(true) as Response)
         } else if (action == RetentionLeaseActions.Remove.INSTANCE) {
             // cancelRestore() releasing the leader side retention leases
