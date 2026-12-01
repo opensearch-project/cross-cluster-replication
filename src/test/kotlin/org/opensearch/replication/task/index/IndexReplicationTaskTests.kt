@@ -541,8 +541,9 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
     fun testCancelRestoreToleratesMissingFollowerIndex() = runBlocking {
         val replicationTask = newTask()
         followerIndexMissing = true
-        runFailedTaskThenCleanup(FailedState(emptyMap(), "restore failed", duringRestore = true), task = replicationTask)
-        assertThat(cleanupActions).containsExactly("lease", "delete")
+        runFailedTaskThenCleanup(FailedState(emptyMap(), "restore failed", duringRestore = true), task = replicationTask,
+                followerPresent = false)
+        assertThat(cleanupActions).`as`("no shards, so no leases to remove").containsExactly("delete")
         assertThat(deletedIndices).isEmpty()
     }
 
@@ -559,6 +560,20 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         assertThat(deletedIndices).isEmpty()
     }
 
+    /** The same, while this node is the one tracking the task: there is no restore to remove. */
+    fun testCleanupBeforeExecuteWhileTrackingKeepsFollowerIndex() = runBlocking {
+        val replicationTask = newTask()
+        val metadata = Metadata.builder(metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId))
+                .put(followerIndexMetadata())
+                .build()
+        setState(clusterService, ClusterState.builder(clusterService.state()).metadata(metadata).build())
+        assertThat(replicationTask.isTrackingTaskForIndex()).isTrue()
+
+        replicationTask.runCleanup()
+
+        assertThat(cleanupActions).isEmpty()
+    }
+
     /** A vanished restore entry with unassigned primaries is a partial restore to remove. */
     fun testVanishedRestoreWithUnassignedPrimariesIsDuringRestore() = runBlocking {
         assertThat(failureAfterRestoreEntryVanishes(primaryActive = false).duringRestore).isTrue()
@@ -569,7 +584,13 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         assertThat(failureAfterRestoreEntryVanishes(primaryActive = true).duringRestore).isFalse()
     }
 
-    private suspend fun failureAfterRestoreEntryVanishes(primaryActive: Boolean): FailedState = coroutineScope {
+    /** A vanished restore entry with no follower index in the routing table is also a restore failure. */
+    fun testVanishedRestoreWithoutFollowerIndexIsDuringRestore() = runBlocking {
+        assertThat(failureAfterRestoreEntryVanishes(primaryActive = false, followerRouted = false).duringRestore).isTrue()
+    }
+
+    private suspend fun failureAfterRestoreEntryVanishes(primaryActive: Boolean, followerRouted: Boolean = true)
+            : FailedState = coroutineScope {
         val replicationTask = newTask()
         val snapshot = Snapshot("$REMOTE_REPOSITORY_PREFIX$connectionName", SnapshotId("snapshotName", "snapshotUUID"))
         val localNodeId = clusterService.state().nodes.localNodeId
@@ -595,7 +616,7 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
             val shardId = ShardId(followerMetadata.index(followerIndex).index, 0)
             routing.add(IndexRoutingTable.builder(shardId.index)
                     .addShard(TestShardRouting.newShardRouting(shardId, localNodeId, true, ShardRoutingState.STARTED)))
-        } else {
+        } else if (followerRouted) {
             routing.addAsNew(followerMetadata.index(followerIndex))
         }
         setState(clusterService, ClusterState.builder(clusterService.state())
@@ -723,20 +744,22 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
     }
 
     private suspend fun runFailedTaskThenCleanup(initialState: FailedState, taskPresent: Boolean = true,
-                                                 replicated: Boolean = true, task: IndexReplicationTask? = null) {
+                                                 replicated: Boolean = true, task: IndexReplicationTask? = null,
+                                                 followerPresent: Boolean = true) {
         val replicationTask = task ?: newTask()
         // Core keeps an empty tasks custom once the last task is removed, rather than dropping it.
         val base = if (taskPresent) metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId)
                    else Metadata.builder().put(storeIndexMetadata(), false)
                            .putCustom(PersistentTasksCustomMetadata.TYPE, PersistentTasksCustomMetadata.builder().build())
                            .build()
-        val followerMetadata = Metadata.builder(base).put(followerIndexMetadata(replicated)).build()
+        val metadata = Metadata.builder(base)
+        if (followerPresent) metadata.put(followerIndexMetadata(replicated))
+        val followerMetadata = metadata.build()
+        val routing = RoutingTable.builder().addAsNew(storeIndexMetadata())
+        if (followerPresent) routing.addAsNew(followerMetadata.index(followerIndex))
         setState(clusterService, ClusterState.builder(clusterService.state())
                 .metadata(followerMetadata)
-                .routingTable(RoutingTable.builder()
-                        .addAsNew(storeIndexMetadata())
-                        .addAsNew(followerMetadata.index(followerIndex))
-                        .build())
+                .routingTable(routing.build())
                 .build())
 
         withTimeout(30000) { replicationTask.execute(this, initialState) }
