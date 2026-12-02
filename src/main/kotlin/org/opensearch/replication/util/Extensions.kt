@@ -41,6 +41,10 @@ import org.opensearch.snapshots.SnapshotId
 import org.opensearch.transport.ConnectTransportException
 import org.opensearch.transport.NodeDisconnectedException
 import org.opensearch.transport.NodeNotConnectedException
+import org.opensearch.cluster.node.DiscoveryNode
+import org.opensearch.cluster.node.DiscoveryNodeRole
+import org.opensearch.persistent.PersistentTasksCustomMetadata.Assignment
+import java.util.function.Predicate
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.lang.Exception
@@ -213,3 +217,27 @@ fun Throwable.stackTraceToString(): String {
     pw.flush()
     return sw.toString()
 }
+
+/*
+ * Node filter for the control-plane replication persistent tasks (index replication and
+ * auto-follow). Both open a remote cluster client to the leader in order to run, so they can only
+ * be assigned to a node that holds the remote_cluster_client role.
+ *
+ * Persistent task placement does not go through the shard allocation deciders, so the core default
+ * (DiscoveryNode::isDataNode) happily picks nodes that can never run these tasks - notably
+ * search-only nodes, whose role reports canContainData = true but which can never hold the
+ * remote_cluster_client role, since the search role cannot be combined with any other role.
+ *
+ * isDataNode is retained so that these tasks keep off cluster-manager-only and coordinator-only
+ * nodes, as they do today.
+ */
+val REPLICATION_CONTROL_TASK_NODE_FILTER: Predicate<DiscoveryNode> =
+        Predicate { node -> node.isDataNode && node.isRemoteClusterClient }
+
+/*
+ * Returned when no node in the cluster satisfies REPLICATION_CONTROL_TASK_NODE_FILTER. The task
+ * stays in the cluster state unassigned with this explanation and is assigned automatically once a
+ * suitable node joins, rather than being started on a node where it is guaranteed to fail.
+ */
+val NO_REMOTE_CLUSTER_CLIENT_NODE = Assignment(null,
+        "no data node with the ${DiscoveryNodeRole.REMOTE_CLUSTER_CLIENT_ROLE.roleName()} role found")
