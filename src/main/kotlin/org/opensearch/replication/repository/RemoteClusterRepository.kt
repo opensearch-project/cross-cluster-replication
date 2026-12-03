@@ -21,6 +21,9 @@ import org.opensearch.replication.util.restoreShardWithRetries
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
+import org.opensearch.OpenSearchTimeoutException
 import org.opensearch.replication.metadata.ReplicationMetadataManager
 import org.opensearch.replication.metadata.store.ReplicationMetadata
 import org.opensearch.replication.util.coroutineContext
@@ -304,16 +307,17 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
         leaderShardId = ShardId(snapshotShardId.indexName,
                 leaderClusterState.metadata.index(indexId.name).indexUUID,
                 snapshotShardId.id)
+        // Read before the leader opens a restore session, so a failed read leaves no session to release
+        val replMetadata = getReplicationMetadata(followerIndexName)
         restoreUUID = UUIDs.randomBase64UUID()
         val getStoreMetadataRequest = GetStoreMetadataRequest(restoreUUID, leaderShardNode, leaderShardId,
             RemoteClusterRetentionLeaseHelper.getFollowerClusterNameWithUUID(clusterService.clusterName.value(), clusterService.state().metadata.clusterUUID()),
              followerShardId)
 
         // Gets the remote store metadata
-        val metadataResponse = executeActionOnRemote(GetStoreMetadataAction.INSTANCE, getStoreMetadataRequest, followerIndexName)
+        val metadataResponse = leaderClusterClient.suspendExecute(replMetadata, GetStoreMetadataAction.INSTANCE, getStoreMetadataRequest)
         val metadataSnapshot = metadataResponse.metadataSnapshot
 
-        val replMetadata = getReplicationMetadata(followerIndexName)
         // 2. Request for individual files from leader cluster for this shardId
         // make sure the store is not released until we are done.
         val fileMetadata = ArrayList(metadataSnapshot.asMap().values)
@@ -361,7 +365,7 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
 
 
     // Runs from the transfer's listener, which can complete on a transport thread, so it must not block.
-    private fun releaseLeaderResources(restoreUUID: String, leaderShardNode: DiscoveryNode,
+    internal fun releaseLeaderResources(restoreUUID: String, leaderShardNode: DiscoveryNode,
                                        leaderShardId: ShardId, followerShardId: ShardId, replMetadata: ReplicationMetadata) {
         try {
             val releaseResourcesReq = ReleaseLeaderResourcesRequest(restoreUUID, leaderShardNode, leaderShardId,
@@ -413,8 +417,16 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
     }
 
 
-    private suspend fun getReplicationMetadata(followerIndex: String): ReplicationMetadata {
-        return replicationMetadataManager.getIndexReplicationMetadata(followerIndex, fetch_from_primary = true)
+    /** Reads the follower's replication metadata, failing after [timeoutMillis] as the blocking read did. */
+    internal suspend fun getReplicationMetadata(followerIndex: String,
+                                                timeoutMillis: Long = REMOTE_CLUSTER_REPO_REQ_TIMEOUT_IN_MILLI_SEC): ReplicationMetadata {
+        try {
+            return withTimeout(timeoutMillis) {
+                replicationMetadataManager.getIndexReplicationMetadata(followerIndex, fetch_from_primary = true)
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw OpenSearchTimeoutException("Timed out after ${timeoutMillis}ms reading the replication metadata of $followerIndex", e)
+        }
     }
 
     // getShardSnapshotStatus returns its result directly, so its metadata read has to block.
@@ -438,15 +450,4 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
 
     }
 
-    /*
-    * Makes transport action to the leader cluster by making a non blocking call.
-    */
-    private suspend fun <T : ActionResponse> executeActionOnRemote(actionType: ActionType<T>,
-                                                                   actionRequest: ActionRequest,
-                                                                   followerIndex: String): T {
-
-        val replMetadata = getReplicationMetadata(followerIndex)
-        return leaderClusterClient.suspendExecute(replMetadata, actionType, actionRequest)
-
-    }
 }

@@ -796,7 +796,7 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
         return MonitoringState
     }
 
-    private suspend fun stopReplication(state: FailedState): IndexReplicationState {
+    internal suspend fun stopReplication(state: FailedState): IndexReplicationState {
         try {
             log.info("Going to initiate stop of index $followerIndexName due to deletion of corresponding leader index ${leaderIndex.name}")
             // Sent in a default context, as the stash here did, without blocking the coroutine's thread

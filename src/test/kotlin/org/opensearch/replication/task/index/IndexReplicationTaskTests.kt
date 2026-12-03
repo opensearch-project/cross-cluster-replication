@@ -18,6 +18,11 @@ import com.nhaarman.mockitokotlin2.spy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withTimeout
+import org.opensearch.commons.ConfigConstants
+import org.opensearch.commons.replication.action.ReplicationActions
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.assertj.core.api.Assertions.assertThat
@@ -382,6 +387,38 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
      * A pause that fails for any reason other than "already paused" leaves the index unpaused, so the index task must
      * still report the failure and keep the original shard failure in the message.
      */
+    /**
+     * The stop after the leader index is deleted is sent with no user and does not hold the coroutine's thread while
+     * it waits for the answer.
+     */
+    fun testStopAfterLeaderDeletionIsSentWithNoUserAndDoesNotBlock() {
+        val client = StopClient("testName")
+        val replicationTask = createIndexReplicationTask(client)
+        val dispatcher = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            runBlocking {
+                val stop = async(dispatcher) {
+                    client.threadPool().threadContext.putTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT, "caller|role")
+                    replicationTask.stopReplication(FailedState(emptyMap(), "leader index deleted"))
+                }
+                assertBusy { assertEquals("the stop was sent", 1, client.stopUsers.size) }
+                // The single thread of the dispatcher is free while the stop waits, so other work runs on it.
+                val ran = java.util.concurrent.CountDownLatch(1)
+                dispatcher.executor.execute { ran.countDown() }
+                val other = if (ran.await(2, TimeUnit.SECONDS)) "ran" else null
+                // Answer before asserting, so a blocked thread is released and the test ends
+                client.answer()
+                val result = withTimeout(5_000) { stop.await() }
+
+                assertEquals("the stop does not hold the coroutine's thread", "ran", other)
+                assertEquals("the stop carries no user", listOf<String?>(null), client.stopUsers)
+                assertEquals(CompletedState, result)
+            }
+        } finally {
+            dispatcher.close()
+        }
+    }
+
     fun testAutoPauseFailureOtherThanAlreadyPausedFailsReplication() = runBlocking {
         val client = PauseClient("testName") { _, _ -> IllegalStateException("Cannot pause when in FAILED state") }
         val replicationTask = runAutoPause(client, expectedPauses = 1)
@@ -640,6 +677,28 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
 /**
  * Answers each pause request with [failureFor]: null accepts the pause, an exception rejects it. Attempts count from 1.
  */
+/** Holds the internal stop request until [answer], and records the user it was sent with. */
+open class StopClient(testName: String) : NoOpClient(testName) {
+    val stopUsers: MutableList<String?> = Collections.synchronizedList(ArrayList())
+    // A val, so the spy the test task wraps around this client shares it
+    private val pending = java.util.concurrent.atomic.AtomicReference<ActionListener<AcknowledgedResponse>>()
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <Request : ActionRequest, Response : ActionResponse> doExecute(
+            action: ActionType<Response>?, request: Request?, listener: ActionListener<Response>) {
+        if (action?.name() == ReplicationActions.INTERNAL_STOP_REPLICATION_ACTION_NAME) {
+            stopUsers.add(threadPool().threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT))
+            pending.set(listener as ActionListener<AcknowledgedResponse>)
+        } else {
+            super.doExecute(action, request, listener)
+        }
+    }
+
+    fun answer() {
+        pending.get().onResponse(AcknowledgedResponse(true))
+    }
+}
+
 open class PauseClient(testName: String,
                        private val failureFor: (Int, PauseIndexReplicationRequest) -> Exception?) : NoOpClient(testName) {
     val pauseRequests: MutableList<PauseIndexReplicationRequest> = Collections.synchronizedList(ArrayList())
