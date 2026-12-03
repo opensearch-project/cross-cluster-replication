@@ -31,6 +31,7 @@ import org.apache.logging.log4j.LogManager
 import org.apache.lucene.index.IndexCommit
 import org.opensearch.Version
 import org.opensearch.core.action.ActionListener
+import org.opensearch.action.support.clustermanager.AcknowledgedResponse
 import org.opensearch.action.ActionRequest
 import org.opensearch.core.action.ActionResponse
 import org.opensearch.action.ActionType
@@ -334,7 +335,7 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
                         } else {
                             log.error("Not retrying restore shard for ${store.shardId()} follower=$followerIndexName, leaderShard=$leaderShardId")
                             store.decRef()
-                            releaseLeaderResources(restoreUUID, leaderShardNode, leaderShardId, followerShardId, followerIndexName)
+                            releaseLeaderResources(restoreUUID, leaderShardNode, leaderShardId, followerShardId, replMetadata)
                             listener.onFailure(e)
                         }
 
@@ -343,7 +344,7 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
                     override fun onResponse(response: Void?) {
                         log.info("Restore successful for ${store.shardId()}")
                         store.decRef()
-                        releaseLeaderResources(restoreUUID, leaderShardNode, leaderShardId, followerShardId, followerIndexName)
+                        releaseLeaderResources(restoreUUID, leaderShardNode, leaderShardId, followerShardId, replMetadata)
                         listener.onResponse(null)
                     }
                 })
@@ -351,7 +352,7 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
             log.info("Initializing with empty store for shard:" + snapshotShardId.id)
             store.createEmpty(store.indexSettings().indexVersionCreated.luceneVersion)
             store.decRef()
-            releaseLeaderResources(restoreUUID, leaderShardNode, leaderShardId, followerShardId, followerIndexName)
+            releaseLeaderResources(restoreUUID, leaderShardNode, leaderShardId, followerShardId, replMetadata)
             listener.onResponse(null)
         } else {
             multiChunkTransfer.start()
@@ -359,18 +360,27 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
     }
 
 
+    // Runs from the transfer's listener, which can complete on a transport thread, so it must not block.
     private fun releaseLeaderResources(restoreUUID: String, leaderShardNode: DiscoveryNode,
-                                       leaderShardId: ShardId, followerShardId: ShardId, followerIndexName: String) {
+                                       leaderShardId: ShardId, followerShardId: ShardId, replMetadata: ReplicationMetadata) {
         try {
             val releaseResourcesReq = ReleaseLeaderResourcesRequest(restoreUUID, leaderShardNode, leaderShardId,
                     clusterService.clusterName.value(), followerShardId)
-            if (leaderClusterGetAction(ReleaseLeaderResourcesAction.INSTANCE, releaseResourcesReq, followerIndexName).isAcknowledged) {
-                log.info("Successfully released resources at the leader cluster for $leaderShardId at $leaderShardNode")
-            }
+            leaderClusterClient.execute(replMetadata, ReleaseLeaderResourcesAction.INSTANCE, releaseResourcesReq,
+                    object : ActionListener<AcknowledgedResponse> {
+                        override fun onResponse(response: AcknowledgedResponse) {
+                            if (response.isAcknowledged) {
+                                log.info("Successfully released resources at the leader cluster for $leaderShardId at $leaderShardNode")
+                            }
+                        }
+
+                        override fun onFailure(e: Exception) {
+                            log.error("Releasing leader resource failed due to ${e.stackTraceToString()}")
+                        }
+                    })
         } catch (e: Exception) {
             log.error("Releasing leader resource failed due to ${e.stackTraceToString()}")
         }
-
     }
 
     override fun isReadOnly(): Boolean {
@@ -403,7 +413,12 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
     }
 
 
-    private fun getReplicationMetadata(followerIndex: String): ReplicationMetadata {
+    private suspend fun getReplicationMetadata(followerIndex: String): ReplicationMetadata {
+        return replicationMetadataManager.getIndexReplicationMetadata(followerIndex, fetch_from_primary = true)
+    }
+
+    // getShardSnapshotStatus returns its result directly, so its metadata read has to block.
+    private fun getReplicationMetadataBlocking(followerIndex: String): ReplicationMetadata {
         return replicationMetadataManager.getIndexReplicationMetadata(followerIndex,
                 repositoryMetadata.leaderClusterName(), fetch_from_primary = true)
     }
@@ -417,7 +432,7 @@ class RemoteClusterRepository(private val repositoryMetadata: RepositoryMetadata
                                                             actionRequest: ActionRequest,
                                                             followerIndex: String): T {
 
-        val replMetadata = getReplicationMetadata(followerIndex)
+        val replMetadata = getReplicationMetadataBlocking(followerIndex)
         return leaderClusterClient.execute(replMetadata, actionType, actionRequest,
                 REMOTE_CLUSTER_REPO_REQ_TIMEOUT_IN_MILLI_SEC)
 
