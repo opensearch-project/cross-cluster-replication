@@ -124,6 +124,30 @@ class ReplicationMetadataManagerPluginSubjectTests : OpenSearchTestCase() {
         )
     }
 
+    fun testRolesOnTheCallerAreNotSentWithThePluginSubjectRequests() {
+        val pluginClient = PluginClient(RecordingClient(threadPool))
+        pluginClient.setSubject(MarkingSubject(threadPool))
+        val manager = ReplicationMetadataManager(clusterService, pluginClient,
+            ReplicationMetadataStore(pluginClient, clusterService, NamedXContentRegistry.EMPTY))
+        val roles = FOLLOWER_USER.toInjectedRoles()
+        val threadContext = threadPool.threadContext
+
+        val after = runBlocking {
+            // The caller runs with injected roles in its context while it calls the manager
+            threadContext.putTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES, roles)
+            manager.addIndexReplicationMetadata("follower", "conn", "leader", ReplicationOverallState.RUNNING,
+                FOLLOWER_USER, null, null, Settings.EMPTY)
+            threadContext.getTransient<String>(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES)
+        }
+
+        assertEquals(
+            listOf(ClusterHealthAction.NAME, PutMappingAction.NAME, IndexAction.NAME, UpdateReplicationStateAction.NAME)
+                .map { "$it as $SUBJECT with roles null" },
+            calls
+        )
+        assertEquals("the caller's roles are back after the manager call", roles, after)
+    }
+
     private fun metadata(): ReplicationMetadata = ReplicationMetadata(
         "conn", ReplicationStoreMetadataType.INDEX.name, ReplicationOverallState.RUNNING.name, "reason",
         ReplicationContext("follower", FOLLOWER_USER), ReplicationContext("leader", FOLLOWER_USER), Settings.EMPTY
