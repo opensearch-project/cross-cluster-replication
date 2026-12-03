@@ -384,10 +384,6 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
     }
 
     /**
-     * A pause that fails for any reason other than "already paused" leaves the index unpaused, so the index task must
-     * still report the failure and keep the original shard failure in the message.
-     */
-    /**
      * The stop after the leader index is deleted is sent with no user and does not hold the coroutine's thread while
      * it waits for the answer.
      */
@@ -419,6 +415,10 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         }
     }
 
+    /**
+     * A pause that fails for any reason other than "already paused" leaves the index unpaused, so the index task must
+     * still report the failure and keep the original shard failure in the message.
+     */
     fun testAutoPauseFailureOtherThanAlreadyPausedFailsReplication() = runBlocking {
         val client = PauseClient("testName") { _, _ -> IllegalStateException("Cannot pause when in FAILED state") }
         val replicationTask = runAutoPause(client, expectedPauses = 1)
@@ -674,9 +674,6 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
     }
 }
 
-/**
- * Answers each pause request with [failureFor]: null accepts the pause, an exception rejects it. Attempts count from 1.
- */
 /** Holds the internal stop request until [answer], and records the user it was sent with. */
 open class StopClient(testName: String) : NoOpClient(testName) {
     val stopUsers: MutableList<String?> = Collections.synchronizedList(ArrayList())
@@ -699,6 +696,9 @@ open class StopClient(testName: String) : NoOpClient(testName) {
     }
 }
 
+/**
+ * Answers each pause request with [failureFor]: null accepts the pause, an exception rejects it. Attempts count from 1.
+ */
 open class PauseClient(testName: String,
                        private val failureFor: (Int, PauseIndexReplicationRequest) -> Exception?) : NoOpClient(testName) {
     val pauseRequests: MutableList<PauseIndexReplicationRequest> = Collections.synchronizedList(ArrayList())
