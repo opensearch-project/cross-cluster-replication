@@ -478,9 +478,9 @@ abstract class MultiClusterRestTestCase : OpenSearchTestCase() {
                 testCluster.lowLevelClient.performRequest(stopRequest)
             }
             catch (e:ResponseException){
-                // 400 = index not being replicated, 404 = index already gone, 500 = internal error
-                // (e.g., missing synonym files). All are acceptable during cleanup.
-                if(e.response.statusLine.statusCode !in setOf(400, 404, 500)) {
+                // 400 = index not being replicated, 500 = internal error (e.g., missing synonym files)
+                // Both are acceptable during cleanup - we just want to ensure indices can be deleted
+                if(e.response.statusLine.statusCode != 400 && e.response.statusLine.statusCode != 500) {
                     throw e
                 }
             }

@@ -79,6 +79,7 @@ open class NoOpClient(testName :String) : NoOpNodeClient(testName) {
             listener.onResponse(settingResponse as Response)
         } else if (action == RestoreSnapshotAction.INSTANCE) {
             if (IndexReplicationTaskTests.restoreFails) {
+                IndexReplicationTaskTests.onRestoreCall?.invoke()
                 listener.onFailure(IllegalStateException("restore failed"))
                 return
             }
@@ -96,6 +97,11 @@ open class NoOpClient(testName :String) : NoOpNodeClient(testName) {
             val field: Field = obj.getDeclaredField("state")
             field.setAccessible(true)
             val taskState = field.get(r) as IndexReplicationState
+            if (taskState is FailedState && IndexReplicationTaskTests.failNextFailedStateUpdate) {
+                IndexReplicationTaskTests.failNextFailedStateUpdate = false
+                listener.onFailure(ProcessClusterEventTimeoutException(TimeValue.timeValueSeconds(30), "update-task-state"))
+                return
+            }
 
             IndexReplicationTaskTests.currentTaskState = taskState
             IndexReplicationTaskTests.stateChanges++
@@ -158,6 +164,7 @@ open class NoOpClient(testName :String) : NoOpNodeClient(testName) {
         } else if (action == DeleteIndexAction.INSTANCE) {
             // cancelRestore() removing a partial restore
             IndexReplicationTaskTests.cleanupActions.add("delete")
+            IndexReplicationTaskTests.onDelete?.invoke()
             if (IndexReplicationTaskTests.followerIndexMissing) {
                 listener.onFailure(IndexNotFoundException(IndexReplicationTaskTests.followerIndex))
                 return

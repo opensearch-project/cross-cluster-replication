@@ -104,6 +104,9 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         var followerIndexMissing = false
         var deleteFailures = 0
         var deleteHangs = false
+        var failNextFailedStateUpdate = false
+        var onRestoreCall: (() -> Unit)? = null
+        var onDelete: (() -> Unit)? = null
 
         // Recorded by NoOpClient so cleanup()'s effects can be asserted.
         val deletedIndices :MutableList<String> = mutableListOf()
@@ -511,13 +514,45 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         assertThat(removedRetentionLeases).isEqualTo(0)
     }
 
-    /** The restore can fail before the follower index exists; the failure is still persisted. */
+    /** The restore can fail before the follower index exists; there is nothing to remove. */
+    fun testRestoreFailureWithoutFollowerIndexFails() = runBlocking {
+        runFailedRestore(newTask(), followerPresent = false)
+        assertThat(cleanupActions).isEmpty()
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** The index can disappear between the ownership check and the delete; the failure is still persisted. */
     fun testCancelRestoreToleratesMissingFollowerIndex() = runBlocking {
-        val replicationTask = newTask()
         followerIndexMissing = true
-        runFailedRestore(replicationTask, followerPresent = false)
-        assertThat(cleanupActions).`as`("no shards, so no leases to remove").containsExactly("delete")
+        runFailedRestore(newTask())
+        assertThat(cleanupActions).containsExactly("lease", "delete")
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** A retry must not delete an index created under the follower name after the first attempt. */
+    fun testRestoreFailureKeepsIndexReplacedBetweenAttempts() = runBlocking {
+        val replicationTask = newTask()
+        replicationTask.cancelRestoreRetryDelayMs = 1
+        deleteFailures = 1
+        onDelete = {
+            onDelete = null
+            val replacement = IndexMetadata.builder(followerIndex).settings(settings(Version.CURRENT)
+                    .put(ReplicationPlugin.REPLICATED_INDEX_SETTING.key, "leader-index")
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "replaced-uuid")).numberOfShards(1).numberOfReplicas(0)
+            setState(clusterService, ClusterState.builder(clusterService.state())
+                    .metadata(Metadata.builder(clusterService.state().metadata).put(replacement)).build())
+        }
+        runFailedRestore(replicationTask)
+        assertThat(cleanupActions.count { it == "delete" }).isEqualTo(1)
         assertThat(deletedIndices).isEmpty()
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** If persisting FAILED fails, the same failure is persisted again; the teardown doesn't run twice. */
+    fun testFailedPersistRetriesSameFailure() = runBlocking {
+        failNextFailedStateUpdate = true
+        runFailedRestore(newTask())
+        assertThat(cleanupActions.count { it == "delete" }).isEqualTo(1)
         assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
     }
 
@@ -542,7 +577,7 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         assertThat(deletedIndices).isEmpty()
         assertThat((currentTaskState as FailedState).errorMsg)
                 .startsWith("restore failed")
-                .contains("could not be removed; run _stop")
+                .contains("could not be removed; delete it, then retry _start")
     }
 
     /** _stop or a reassignment during the teardown must not persist FAILED; cleanup() takes over. */
@@ -761,21 +796,38 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         assertThat(deletedIndices).containsExactly(followerIndex)
     }
 
-    /** The restore call can fail after creating the follower index; that index is removed before FAILED. */
+    /** The restore call can fail after our restore started; that restore is removed before FAILED. */
     fun testRestoreCallFailureRemovesPartialRestore() = runBlocking {
-        val replicationTask = newTask()
-        restoreFails = true
-        // In metadata but not the routing table, so the task starts a restore instead of resuming.
-        setState(clusterService, ClusterState.builder(clusterService.state())
-                .metadata(Metadata.builder(metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId))
-                        .put(followerIndexMetadata()))
-                .routingTable(RoutingTable.builder().addAsNew(storeIndexMetadata()).build())
-                .build())
-
-        withTimeout(30000) { replicationTask.execute(this, InitialState) }
-
+        restoreCallFailsLeaving { followerState({ snapshotPrimary(it) }, RestoreInProgress.State.INIT) }
         assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
         assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** Our restore can also have failed and been cleaned up by the time the call returns. */
+    fun testRestoreCallFailureRemovesRestoreThatAlreadyFailed() = runBlocking {
+        restoreCallFailsLeaving { followerState({ snapshotPrimary(it) }) }
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** The call also fails when another index took the name first, even one carrying the replicated setting. */
+    fun testRestoreCallFailureKeepsIndexItDidNotRestore() = runBlocking {
+        restoreCallFailsLeaving { followerState({
+            TestShardRouting.newShardRouting(it, clusterService.state().nodes.localNodeId, true, ShardRoutingState.STARTED)
+        }) }
+        assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** Starts a bootstrap whose restore call fails after the cluster state becomes [after]. */
+    private suspend fun restoreCallFailsLeaving(after: () -> ClusterState) {
+        val replicationTask = newTask()
+        restoreFails = true
+        onRestoreCall = { setState(clusterService, after()) }
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId))
+                .routingTable(RoutingTable.builder().addAsNew(storeIndexMetadata()).build())
+                .build())
+        withTimeout(30000) { replicationTask.execute(this, InitialState) }
     }
 
     private suspend fun runFailedTaskThenCleanup(initialState: FailedState) {
@@ -949,6 +1001,9 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         followerIndexMissing = false
         deleteFailures = 0
         deleteHangs = false
+        failNextFailedStateUpdate = false
+        onRestoreCall = null
+        onDelete = null
         removedRetentionLeases = 0
         var threadPool = TestThreadPool("IndexReplicationTask")
         //Hack Alert : Though it is meant to force rejection , this is to make overallTaskScope not null

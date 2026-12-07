@@ -151,7 +151,11 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
                     .isNotEqualTo(ClusterHealthStatus.RED)
             }, 120, TimeUnit.SECONDS)
 
-            // And _start can be retried without any manual cleanup. Previously the orphaned index tripped the
+            // _stop clears the FAILED replication even though its index is gone.
+            followerClient.stopReplication(followerIndexName)
+            assertThat(followerClient.replicationStatus(followerIndexName)["status"]).isEqualTo("REPLICATION NOT IN PROGRESS")
+
+            // And _start works again with no manual delete. Previously the orphaned index tripped the
             // "Cant use same index again for replication" guard and the retry failed with a 400.
             assertThat(
                 leaderClient.indices()
