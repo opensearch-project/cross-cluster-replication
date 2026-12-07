@@ -635,6 +635,60 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
             )
         ).isTrue()
     }
+
+    fun testCollectDesiredSettingsSkipsSettingNotRegisteredOnFollower() {
+        // Regression for issue #1780: a leader index can carry a setting owned by a plugin that is not
+        // installed on the follower (for example index.knn). It used to throw a NullPointerException, which
+        // stopped alias and mapping sync. The unknown setting is skipped and the rest is still collected.
+        val indexScopedSettings = IndexScopedSettings.DEFAULT_SCOPED_SETTINGS
+        val leaderSettings = Settings.builder()
+            .put("index.knn", true)
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key, "10s")
+            .build()
+        val skipped = ArrayList<String>()
+
+        val desired = IndexReplicationTask.collectDesiredSettings(
+            arrayOf(leaderSettings, Settings.EMPTY), indexScopedSettings, Settings.EMPTY
+        ) { skipped.add(it) }
+
+        assertThat(desired.keySet()).containsExactly(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key)
+        assertThat(desired.get(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key)).isEqualTo("10s")
+        assertThat(skipped).containsExactly("index.knn")
+    }
+
+    fun testCollectDesiredSettingsSkipsUnknownOverriddenSetting() {
+        val indexScopedSettings = IndexScopedSettings.DEFAULT_SCOPED_SETTINGS
+        val overridden = Settings.builder().put("index.some_plugin.setting", "x").build()
+        val skipped = ArrayList<String>()
+
+        val desired = IndexReplicationTask.collectDesiredSettings(
+            arrayOf(Settings.EMPTY, overridden), indexScopedSettings, Settings.EMPTY
+        ) { skipped.add(it) }
+
+        assertThat(desired.isEmpty).isTrue()
+        assertThat(skipped).containsExactly("index.some_plugin.setting")
+    }
+
+    fun testCollectDesiredSettingsStillCollectsKnownSettings() {
+        // Known settings are copied and the overridden settings win over the leader's.
+        val indexScopedSettings = IndexScopedSettings.DEFAULT_SCOPED_SETTINGS
+        val leaderSettings = Settings.builder()
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key, "10s")
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3) // final, must not be copied
+            .build()
+        val overridden = Settings.builder()
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key, "30s")
+            .build()
+        val skipped = ArrayList<String>()
+
+        val desired = IndexReplicationTask.collectDesiredSettings(
+            arrayOf(leaderSettings, overridden), indexScopedSettings, Settings.EMPTY
+        ) { skipped.add(it) }
+
+        assertThat(desired.keySet()).containsExactly(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key)
+        assertThat(desired.get(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.key)).isEqualTo("30s")
+        assertThat(skipped).isEmpty()
+    }
 }
 
 /**

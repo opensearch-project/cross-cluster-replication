@@ -73,6 +73,7 @@ import org.opensearch.cluster.routing.allocation.decider.EnableAllocationDecider
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.core.common.io.stream.StreamOutput
 import org.opensearch.common.logging.Loggers
+import org.opensearch.common.settings.IndexScopedSettings
 import org.opensearch.common.settings.Setting
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.settings.SettingsModule
@@ -101,6 +102,7 @@ import org.opensearch.tasks.TaskManager
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest
 import org.opensearch.threadpool.ThreadPool
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Predicate
 import java.util.stream.Collectors
 import kotlin.coroutines.resume
@@ -146,6 +148,7 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
 
     private var metadataUpdate :MetadataUpdate? = null
     private var metadataPoller: Job? = null
+    private val unknownSettingsWarned: MutableSet<String> = ConcurrentHashMap.newKeySet()
     companion object {
         val blSettings  : Set<Setting<*>> = setOf(
                 REPLICATION_INDEX_TRANSLOG_PRUNING_ENABLED_SETTING,
@@ -180,6 +183,45 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
             }
             val autoExpandReplicas = followerSettings.get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS)
             return autoExpandReplicas != null && autoExpandReplicas != "false"
+        }
+
+        /**
+         * Builds the settings that should exist on the follower: the leader's settings, overridden by the
+         * settings given when replication was started. Private, final and private-index settings are not
+         * copied. A key that is not registered on this cluster (for example a setting owned by a plugin that
+         * is only installed on the leader) cannot be applied here, so it is skipped and reported through
+         * [onUnknownSetting] instead of failing the whole metadata sync.
+         *
+         * See: https://github.com/opensearch-project/cross-cluster-replication/issues/1780
+         */
+        fun collectDesiredSettings(
+            settingsList: Array<Settings>,
+            indexScopedSettings: IndexScopedSettings,
+            followerSettings: Settings,
+            onUnknownSetting: (String) -> Unit = {}
+        ): Settings {
+            val desiredSettingsBuilder = Settings.builder()
+            for (settings in settingsList) {
+                for (key in settings.keySet()) {
+                    if (indexScopedSettings.isPrivateSetting(key)) {
+                        continue
+                    }
+                    // Skip number_of_replicas when auto_expand_replicas is active on the follower.
+                    // See: https://github.com/opensearch-project/cross-cluster-replication/issues/1661
+                    if (shouldSkipSettingSync(key, followerSettings)) {
+                        continue
+                    }
+                    val setting = indexScopedSettings[key]
+                    if (setting == null) {
+                        onUnknownSetting(key)
+                        continue
+                    }
+                    if (!setting.isPrivateIndex && !setting.isFinal) {
+                        desiredSettingsBuilder.copy(key, settings)
+                    }
+                }
+            }
+            return desiredSettingsBuilder.build()
         }
 
         /**
@@ -547,31 +589,20 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
                 val indexScopedSettings = settingsModule.indexScopedSettings
 
                 val settingsList = arrayOf(leaderSettings, overriddenSettings)
-                val desiredSettingsBuilder = Settings.builder()
                 // Desired settings are taking leader Settings and then overriding them with desired settings
-                for (settings in settingsList) {
-                    for (key in settings.keySet()) {
-                        if (indexScopedSettings.isPrivateSetting(key)) {
-                            continue
-                        }
-                        // Skip number_of_replicas when auto_expand_replicas is active on the follower.
-                        // See: https://github.com/opensearch-project/cross-cluster-replication/issues/1661
-                        if (shouldSkipSettingSync(key, followerSettings)) {
-                            continue
-                        }
-                        val setting = indexScopedSettings[key]
-                        if (!setting.isPrivateIndex && !setting.isFinal) {
-                            desiredSettingsBuilder.copy(key, settings);
-                        }
+                val desiredSettings = collectDesiredSettings(settingsList, indexScopedSettings, followerSettings) { key ->
+                    // Warn once per setting for the lifetime of this task, not on every sync cycle.
+                    if (unknownSettingsWarned.add(key)) {
+                        log.warn("Skipping index setting [$key] of leader index ${leaderIndex.name} as it is not registered " +
+                                "on this cluster. Install the plugin that registers it on the follower if it must be replicated.")
                     }
                 }
-                val desiredSettings = desiredSettingsBuilder.build()
 
                 val changedSettingsBuilder = Settings.builder()
                 for(key in desiredSettings.keySet()) {
                     if (desiredSettings.get(key) != followerSettings.get(key)) {
                         //Not intended setting on follower side.
-                        val setting = indexScopedSettings[key]
+                        val setting = indexScopedSettings[key] ?: continue
                         if (indexScopedSettings.isPrivateSetting(key) || setting.isFinal) {
                             continue
                         }
