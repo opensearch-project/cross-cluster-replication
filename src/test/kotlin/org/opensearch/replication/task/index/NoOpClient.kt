@@ -41,6 +41,8 @@ import org.opensearch.common.settings.Settings
 import org.opensearch.core.xcontent.ToXContent
 import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.core.index.Index
+import org.opensearch.cluster.metadata.ProcessClusterEventTimeoutException
+import org.opensearch.common.unit.TimeValue
 import org.opensearch.index.IndexNotFoundException
 import org.opensearch.index.get.GetResult
 import org.opensearch.index.seqno.RetentionLeaseActions
@@ -160,6 +162,13 @@ open class NoOpClient(testName :String) : NoOpNodeClient(testName) {
                 listener.onFailure(IndexNotFoundException(IndexReplicationTaskTests.followerIndex))
                 return
             }
+            if (IndexReplicationTaskTests.deleteFailures > 0) {
+                IndexReplicationTaskTests.deleteFailures--
+                listener.onFailure(ProcessClusterEventTimeoutException(TimeValue.timeValueSeconds(30), "delete-index"))
+                return
+            }
+            // Never answering keeps the delete in flight.
+            if (IndexReplicationTaskTests.deleteHangs) return
             IndexReplicationTaskTests.deletedIndices.addAll((request as DeleteIndexRequest).indices())
             listener.onResponse(AcknowledgedResponse(true) as Response)
         } else if (action == RetentionLeaseActions.Remove.INSTANCE) {

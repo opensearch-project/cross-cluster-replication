@@ -71,6 +71,7 @@ import org.opensearch.cluster.ClusterStateListener
 import org.opensearch.cluster.ClusterStateObserver
 import org.opensearch.cluster.RestoreInProgress
 import org.opensearch.cluster.metadata.IndexMetadata
+import org.opensearch.cluster.routing.RecoverySource
 import org.opensearch.cluster.routing.allocation.decider.EnableAllocationDecider
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.core.common.io.stream.StreamOutput
@@ -145,6 +146,7 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
     private var shouldCallEvalMonitoring = true
     // Lowered by tests.
     internal var cancelRestoreLeaseTimeoutMs = CANCEL_RESTORE_LEASE_TIMEOUT_MS
+    internal var cancelRestoreRetryDelayMs = CANCEL_RESTORE_RETRY_DELAY_MS
     private var isLeaderIndexDeleted = false
     private var updateSettingsContinuousFailCount = 0
     private var updateAliasContinousFailCount = 0
@@ -170,6 +172,10 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
         const val SLEEP_TIME_BETWEEN_POLL_MS = 5000L
         // Caps lease removal at 20s of cleanup's 60s timeout so the index delete still runs.
         const val CANCEL_RESTORE_LEASE_TIMEOUT_MS = 20000L
+        // Delete retries after a restore failure; the delay doubles up to the max.
+        const val CANCEL_RESTORE_DELETE_ATTEMPTS = 5
+        const val CANCEL_RESTORE_RETRY_DELAY_MS = 5000L
+        const val CANCEL_RESTORE_MAX_RETRY_DELAY_MS = 60000L
         const val AUTOPAUSED_REASON_PREFIX = "AutoPaused: "
         const val TASK_CANCELLATION_REASON = AUTOPAUSED_REASON_PREFIX + "Index replication task was cancelled by user"
 
@@ -232,12 +238,18 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
                 val newState = when (currentTaskState.state) {
                     ReplicationState.INIT -> {
                         addListenerToInterruptTask()
-                        if (isResumed()) {
-                            log.debug("Resuming tasks now.")
-                            InitFollowState
-                        } else {
+                        val state = clusterService.state()
+                        if (!isResumed()) {
                             log.info("Starting new index replication: follower=$followerIndexName, leader=$leaderAlias:${leaderIndex.name}")
                             setupAndStartRestore()
+                        } else if (inProgressRestore(state) != null) {
+                            // Our restore created the index but RESTORING wasn't persisted before this task restarted.
+                            RestoreState
+                        } else if (isPartialRestore(state)) {
+                            failRestore("Bootstrap of $followerIndexName did not finish: a follower primary failed to restore")
+                        } else {
+                            log.debug("Resuming tasks now.")
+                            InitFollowState
                         }
                     }
                     ReplicationState.RESTORING -> {
@@ -882,11 +894,10 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
             val tracking = isTrackingTaskForIndex()
             // Unset if setup failed before execute() ran.
             val taskState = if (this::currentTaskState.isInitialized) currentTaskState else null
-            val restoreFailed = (taskState as? FailedState)?.duringRestore == true
-            // markAsFailed() removes the task from cluster state asynchronously, so it may already be gone here.
-            // A stale task is reassigned rather than removed, so an absent task is still ours.
             val restoring = tracking && taskState?.state == ReplicationState.RESTORING
-            if (restoring || (restoreFailed && (tracking || indexTasks().isEmpty()))) {
+            // Covers a failure in INIT, which persists no restore state, and a teardown failRestore() couldn't finish.
+            val partial = tracking && isPartialRestore(clusterService.state())
+            if (restoring || partial) {
                 log.info("Replication stopped before restore could finish, so removing partial restore..")
                 // RESTORING means our restore was accepted, so the index is ours even after _stop strips its setting.
                 cancelRestore(checkCreatedByReplication = !restoring)
@@ -959,20 +970,49 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
     }
 
     private suspend fun cancelRestore(checkCreatedByReplication: Boolean) {
-        // Only undo an index our restore created: the name can be taken by another index before the restore runs.
-        val indexMetadata = clusterService.state().metadata.index(followerIndexName)
-        if (checkCreatedByReplication && indexMetadata != null
-                && REPLICATED_INDEX_SETTING.get(indexMetadata.settings).isEmpty()) {
-            log.warn("Not removing $followerIndexName: it was not created by replication")
-            return
+        if (checkCreatedByReplication && !createdByReplicationOrAbsent()) return
+        removeRestoreLeases()
+        deleteFollowerIndex()
+    }
+
+    /**
+     * Removes our partial restore before the failure is persisted, so a persisted FAILED never leaves it behind.
+     * Only the delete can fail, so only it is retried. Throws only on cancellation, which cleanup() then handles.
+     */
+    private suspend fun failRestore(reason: String): FailedState {
+        if (!createdByReplicationOrAbsent()) return FailedState(Collections.emptyMap(), reason)
+        removeRestoreLeases()
+        var retryDelayMs = cancelRestoreRetryDelayMs
+        for (attempt in 1..CANCEL_RESTORE_DELETE_ATTEMPTS) {
+            try {
+                deleteFollowerIndex()
+                return FailedState(Collections.emptyMap(), reason)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                log.warn("Attempt $attempt to remove partial follower index $followerIndexName failed", e)
+                if (attempt < CANCEL_RESTORE_DELETE_ATTEMPTS) {
+                    delay(retryDelayMs)
+                    retryDelayMs = minOf(retryDelayMs * 2, CANCEL_RESTORE_MAX_RETRY_DELAY_MS)
+                }
+            }
         }
+        return FailedState(Collections.emptyMap(),
+                "$reason. The partial follower index $followerIndexName could not be removed; run _stop on it")
+    }
+
+    // Only undo an index our restore created: the name can be taken by another index before the restore runs.
+    private fun createdByReplicationOrAbsent(): Boolean {
+        val indexMetadata = clusterService.state().metadata.index(followerIndexName) ?: return true
+        if (REPLICATED_INDEX_SETTING.get(indexMetadata.settings).isEmpty()) {
+            log.warn("Not removing $followerIndexName: it was not created by replication")
+            return false
+        }
+        return true
+    }
+
+    private suspend fun removeRestoreLeases() {
         val followerShardIds = clusterService.state().routingTable.indicesRouting().get(followerIndexName)
                 ?.shards()?.map { it.value.shardId }.orEmpty()
-
-        /*
-         * Should be safe to delete the retention leases here for all the shards
-         * as the restore is not yet completed
-         */
         // Leases go before the delete: their ID has no index UUID, so once the index is gone a retried _start can
         // reuse it. Bounded so an unreachable leader can't use up cleanup's timeout before the delete runs.
         withTimeoutOrNull(cancelRestoreLeaseTimeoutMs) {
@@ -984,7 +1024,9 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
                 }
             }
         } ?: log.warn("Timed out removing leader retention leases for $followerIndexName; they expire on the leader")
+    }
 
+    private suspend fun deleteFollowerIndex() {
         /* As given here
          * (https://www.elastic.co/guide/en/elasticsearch/reference/6.8/modules-snapshots.html#_stopping_currently_running_snapshot_and_restore_operations)
          * a snapshot restore can be cancelled by deleting the indices being restored.
@@ -1046,7 +1088,7 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
         } catch(e: Exception) {
             val err = "Unable to initiate restore call for $followerIndexName from $leaderAlias:${leaderIndex.name}"
             log.error(err, e)
-            return FailedState(Collections.emptyMap(), err, duringRestore = true)
+            return failRestore(err)
         }
         cso.waitForNextChange("remote restore start") { inProgressRestore(it) != null }
         return RestoreState
@@ -1078,20 +1120,24 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
              *
              * This we've observed when we trigger the replication on multiple small indices(also autofollow) simultaneously.
              */
-            if (doesValidIndexExists()) {
+            val state = clusterService.state()
+            val reason = """
+                Unable to find in progress restore for remote index: $leaderAlias:$leaderIndex.
+                This can happen if there was a badly timed cluster manager node failure.""".trimIndent()
+            if (isPartialRestore(state)) {
+                // Checked first: a failed restore also passes doesValidIndexExists().
+                return failRestore(reason)
+            } else if (doesValidIndexExists()) {
                 return InitFollowState
             } else {
-                return FailedState(Collections.emptyMap(), """
-                    Unable to find in progress restore for remote index: $leaderAlias:$leaderIndex.
-                    This can happen if there was a badly timed cluster manager node failure.""".trimIndent(),
-                    // Validation also fails while a restored primary relocates; only a partial restore is ours to remove.
-                    duringRestore = !allPrimariesActive())
+                // Validation also fails while a restored primary relocates; that index is kept.
+                return FailedState(Collections.emptyMap(), reason)
             }
         } else if (restore.state() == RestoreInProgress.State.FAILURE) {
             val failureReason = restore.shards().values.find {
                 it.state() == RestoreInProgress.State.FAILURE
             }!!.reason()
-            return FailedState(Collections.emptyMap(), failureReason, duringRestore = true)
+            return failRestore(failureReason)
         } else {
             return InitFollowState
         }
@@ -1121,11 +1167,24 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
             return false
         }
     }
-    private fun allPrimariesActive(): Boolean =
-            clusterService.state().routingTable.index(followerIndexName)?.allPrimaryShardsActive() == true
+
+    /**
+     * A follower primary that core will never allocate: restored from our snapshot, never started, and the restore
+     * is over (RestoreInProgressAllocationDecider). Starting a primary clears its SNAPSHOT recovery source, so a
+     * fully restored index never matches, even while a primary relocates or is lost.
+     */
+    private fun isPartialRestore(cs: ClusterState): Boolean {
+        if (inProgressRestore(cs) != null) return false
+        val repository = RemoteClusterRepository.repoForCluster(leaderAlias)
+        return cs.routingTable.index(followerIndexName)?.shards()?.values?.any { shard ->
+            val primary = shard.primaryShard()
+            primary.unassigned() &&
+                (primary.recoverySource() as? RecoverySource.SnapshotRecoverySource)?.snapshot()?.repository == repository
+        } == true
+    }
 
     private fun inProgressRestore(cs: ClusterState): RestoreInProgress.Entry? {
-        return cs.custom<RestoreInProgress>(RestoreInProgress.TYPE).singleOrNull { entry ->
+        return cs.custom<RestoreInProgress>(RestoreInProgress.TYPE, RestoreInProgress.EMPTY).singleOrNull { entry ->
             entry.snapshot().repository == RemoteClusterRepository.repoForCluster(leaderAlias) &&
                 entry.indices().singleOrNull { idx -> idx == followerIndexName } != null
         }

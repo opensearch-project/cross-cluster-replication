@@ -29,6 +29,7 @@ import org.opensearch.replication.MultiClusterAnnotations
 import org.opensearch.replication.MultiClusterRestTestCase
 import org.opensearch.replication.StartReplicationRequest
 import org.opensearch.replication.getIndexReplicationTask
+import org.opensearch.replication.replicationStatus
 import org.opensearch.replication.startReplication
 import org.opensearch.replication.stopReplication
 import org.opensearch.test.OpenSearchTestCase.assertBusy
@@ -123,8 +124,13 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
                     .isEmpty()
             }, 240, TimeUnit.SECONDS)
 
-            // cleanup() must have removed the partial restore. Without that, the half-restored index survives
-            // with unassigned primaries and holds the cluster RED until an operator deletes it.
+            // FAILED is reported only once the teardown has worked.
+            val status = followerClient.replicationStatus(followerIndexName)
+            assertThat(status["status"]).isEqualTo("FAILED")
+            assertThat(status["reason"].toString()).doesNotContain("could not be removed")
+
+            // The partial restore is removed before FAILED is persisted. Without that, the half-restored index
+            // survives with unassigned primaries and holds the cluster RED until an operator deletes it.
             assertBusy({
                 assertThat(
                     followerClient.indices().exists(GetIndexRequest(followerIndexName), RequestOptions.DEFAULT)
