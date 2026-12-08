@@ -39,17 +39,10 @@ import java.util.concurrent.TimeUnit
  * Covers the cleanup of a bootstrap that fails before the follower index is ready to follow: the partial
  * restore must be removed rather than left behind holding the cluster RED.
  *
- * The race is opened by serialising the per-shard restores rather than throttling bandwidth (`chunk_size` is
- * clamped to `[1mb, 1gb]`, which a small index burns through instantly). The leader index gets many shards,
- * the follower gets `cluster.routing.allocation.node_initial_primaries_recoveries: 1` so only one shard
- * primary restores at a time, and the leader index is deleted right after `_start` returns. Shards that
- * haven't started restoring then fail at `getLeaderClusterState()` with `IndexNotFoundException`.
- *
- * Two levers that don't work, so they aren't retried:
- *  - `cluster.routing.allocation.enable: none` before `_start` hangs the call, because
- *    `addIndexReplicationMetadata(...)` writes to the `.replication-metadata-store` system index before the
- *    persistent task starts, and that index can't allocate with allocation disabled cluster-wide.
- *  - `chunk_size = 1kb` is rejected outright (`must be >= [1mb]`).
+ * The failure is made deterministic by holding the restore: the follower throttles primary recoveries to 0, so
+ * no shard restores until the leader index is deleted and the throttle is lifted. Every shard then fails against
+ * the missing leader. It must be a throttle: core fails a restore shard whose allocation decision is NO
+ * (RestoreService), so allocation.enable or allocation filters fail the restore at once.
  */
 @MultiClusterAnnotations.ClusterConfigurations(
     MultiClusterAnnotations.ClusterConfiguration(clusterName = LEADER),
@@ -66,13 +59,14 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
         createConnectionBetweenClusters(FOLLOWER, LEADER)
 
         try {
-            // Serialise the per-shard restores and throttle each transfer, so that when the leader is deleted
-            // most shards have not begun restoring yet. See the class doc for why this particular throttle.
-            followerClient.setBootstrapThrottle(
-                chunkSize = "1mb",
-                maxConcurrentFileChunks = 1,
-                initialPrimariesRecoveries = 1
-            )
+            // A throw-away replication creates the metadata store index, which the throttle below would block.
+            val warmup = "bootstrap_failure_warmup"
+            leaderClient.indices().create(CreateIndexRequest(warmup).settings(Settings.builder()
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)), RequestOptions.DEFAULT)
+            followerClient.startReplication(StartReplicationRequest("source", warmup, warmup), waitForRestore = true)
+            followerClient.stopReplication(warmup)
+            followerClient.indices().delete(DeleteIndexRequest(warmup), RequestOptions.DEFAULT)
+            leaderClient.indices().delete(DeleteIndexRequest(warmup), RequestOptions.DEFAULT)
 
             val leaderSettings = Settings.builder()
                 .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 20)
@@ -88,9 +82,9 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
             // different, non-representative shortcut in RemoteClusterRepository.
             IndexUtil.fillIndex(leaderClient, leaderIndexName, 2000, 500, 200)
 
-            // wait_for_restore=false -> _start returns as soon as the task reaches RESTORING, leaving the
-            // per-shard restores running in the background. waitForShardsInit=false -> do not block on shards
-            // initializing, they never will here.
+            followerClient.setPrimaryRecoveries(0)
+            // wait_for_restore=false -> _start returns once the task reaches RESTORING. The hold keeps every
+            // shard from restoring until it is lifted below.
             followerClient.startReplication(
                 StartReplicationRequest("source", leaderIndexName, followerIndexName),
                 TimeValue.timeValueSeconds(60),
@@ -98,29 +92,24 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
                 waitForRestore = false
             )
 
-            // The race: remove the leader at the earliest possible moment, right after _start returns at
-            // RESTORING. Deliberately not gated on the follower index existing first, since that check would
-            // burn the very window being exploited.
-            logger.info("_start returned at RESTORING; deleting leader index now to race the shard restores")
+            // The restore creates the follower index before _start returns, and with no shard restoring nothing
+            // can fail and remove it yet.
+            assertThat(
+                followerClient.indices().exists(GetIndexRequest(followerIndexName), RequestOptions.DEFAULT)
+            ).withFailMessage("follower index was never created by the restore").isTrue()
+
             assertThat(
                 leaderClient.indices().delete(DeleteIndexRequest(leaderIndexName), RequestOptions.DEFAULT)
                     .isAcknowledged
             ).isTrue()
 
-            // The restore had already created the follower index before _start returned. If this is false the
-            // reproduction did not reproduce and the assertions below would pass vacuously.
-            assertThat(
-                followerClient.indices().exists(GetIndexRequest(followerIndexName), RequestOptions.DEFAULT)
-            ).withFailMessage("follower index was never created by the restore").isTrue()
+            // Lift the hold: each shard now restores from a leader index that no longer exists.
+            followerClient.setPrimaryRecoveries(null)
 
             // The bootstrap fails and markAsFailed() ends the state machine, so the task goes away.
             assertBusy({
                 assertThat(followerClient.getIndexReplicationTask(followerIndexName))
-                    .withFailMessage(
-                        "index replication task is still present - the bootstrap either has not failed yet " +
-                                "or the restore won the race. Increase the leader index size / lower " +
-                                "chunk_size to widen the window."
-                    )
+                    .withFailMessage("index replication task is still present - the bootstrap has not failed")
                     .isEmpty()
             }, 240, TimeUnit.SECONDS)
 
@@ -170,9 +159,9 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
                 waitForRestore = false
             )
         } finally {
-            // Restore defaults and clean up, so a failure here does not cascade into later tests. The retry
-            // above leaves replication running, so stop it before removing the indices underneath it.
-            runCatching { followerClient.setBootstrapThrottle(null, null, null) }
+            // Clean up so a failure here does not cascade into later tests. The retry above leaves replication
+            // running, so stop it before removing the indices.
+            runCatching { followerClient.setPrimaryRecoveries(null) }
             runCatching { followerClient.stopReplication(followerIndexName) }
             runCatching {
                 followerClient.indices().delete(DeleteIndexRequest(followerIndexName), RequestOptions.DEFAULT)
@@ -183,34 +172,11 @@ class BootstrapFailureIT : MultiClusterRestTestCase() {
         }
     }
 
-    /**
-     * Throttles (or resets) the bootstrap restore on the follower. Pass all-null to reset to defaults.
-     *
-     * `initialPrimariesRecoveries` is the load-bearing one: it serialises snapshot-restore primary recoveries
-     * so most shards have not started when the leader disappears. Transient rather than persistent on purpose,
-     * so a leak cannot slow every subsequent test in the suite.
-     */
-    private fun RestHighLevelClient.setBootstrapThrottle(
-        chunkSize: String?,
-        maxConcurrentFileChunks: Int?,
-        initialPrimariesRecoveries: Int?
-    ) {
-        val chunkSizeKey = "plugins.replication.follower.index.recovery.chunk_size"
-        val parallelKey = "plugins.replication.follower.index.recovery.max_concurrent_file_chunks"
-        val primariesKey = "cluster.routing.allocation.node_initial_primaries_recoveries"
-        val builder = Settings.builder()
-        if (chunkSize != null) builder.put(chunkSizeKey, chunkSize) else builder.putNull(chunkSizeKey)
-        if (maxConcurrentFileChunks != null) {
-            builder.put(parallelKey, maxConcurrentFileChunks)
-        } else {
-            builder.putNull(parallelKey)
-        }
-        if (initialPrimariesRecoveries != null) {
-            builder.put(primariesKey, initialPrimariesRecoveries)
-        } else {
-            builder.putNull(primariesKey)
-        }
-        val request = ClusterUpdateSettingsRequest().transientSettings(builder.build())
-        assertThat(cluster().putSettings(request, RequestOptions.DEFAULT).isAcknowledged).isTrue()
+    /** Throttles primary recoveries (THROTTLE, not NO, so core keeps the restore waiting); null resets it. */
+    private fun RestHighLevelClient.setPrimaryRecoveries(limit: Int?) {
+        val key = "cluster.routing.allocation.node_initial_primaries_recoveries"
+        val settings = if (limit == null) Settings.builder().putNull(key) else Settings.builder().put(key, limit)
+        assertThat(cluster().putSettings(ClusterUpdateSettingsRequest()
+                .transientSettings(settings), RequestOptions.DEFAULT).isAcknowledged).isTrue()
     }
 }
