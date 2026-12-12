@@ -3,7 +3,7 @@ validators
 yamlfix
 cerberus
 pipenv
-filelock>=4.2.1
+filelock>=4.3.0
 requests>=2.33.0
 retry2
 ndg-httpsclient
