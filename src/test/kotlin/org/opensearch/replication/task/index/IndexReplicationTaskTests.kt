@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.Before
 import org.mockito.Mockito
@@ -39,9 +40,18 @@ import org.opensearch.cluster.RestoreInProgress
 import org.opensearch.cluster.metadata.IndexMetadata
 import org.opensearch.cluster.metadata.Metadata
 import org.opensearch.cluster.node.DiscoveryNode
+import org.opensearch.cluster.node.DiscoveryNodeRole
 import org.opensearch.cluster.node.DiscoveryNodes
 import org.opensearch.cluster.routing.RoutingTable
+import org.opensearch.cluster.routing.RecoverySource
+import org.opensearch.cluster.routing.ShardRouting
+import org.opensearch.cluster.routing.UnassignedInfo
+import org.opensearch.repositories.IndexId
 import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest
+import org.opensearch.cluster.routing.IndexRoutingTable
+import org.opensearch.cluster.routing.ShardRoutingState
+import org.opensearch.cluster.routing.TestShardRouting
+import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.settings.SettingsModule
 import org.opensearch.core.common.unit.ByteSizeUnit
@@ -66,6 +76,7 @@ import org.opensearch.replication.metadata.store.ReplicationMetadataStore.Compan
 import org.opensearch.replication.metadata.store.ReplicationStoreMetadataType
 import org.opensearch.replication.repository.REMOTE_REPOSITORY_PREFIX
 import org.opensearch.replication.task.CrossClusterReplicationTask
+import org.opensearch.replication.task.ReplicationState
 import org.opensearch.replication.task.shard.ShardReplicationExecutor
 import org.opensearch.replication.task.shard.ShardReplicationParams
 import org.opensearch.snapshots.Snapshot
@@ -87,6 +98,20 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         var currentTaskState :IndexReplicationState = InitialState
         var stateChanges :Int = 0
         var restoreNotNull = false
+        var restoreFails = false
+        var primaryRecovering = false
+        var leaderUnreachable = false
+        var followerIndexMissing = false
+        var deleteFailures = 0
+        var deleteHangs = false
+        var failNextFailedStateUpdate = false
+        var onRestoreCall: (() -> Unit)? = null
+        var onDelete: (() -> Unit)? = null
+
+        // Recorded by NoOpClient so cleanup()'s effects can be asserted.
+        val deletedIndices :MutableList<String> = mutableListOf()
+        var removedRetentionLeases :Int = 0
+        val cleanupActions :MutableList<String> = mutableListOf()
 
         var followerIndex = "follower-index"
         var connectionName = "leader-cluster"
@@ -441,11 +466,554 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         return (field.get(task) as CoroutineScope).isActive
     }
 
+
+    /** A bootstrap that fails out of RESTORING removes the partial restore before FAILED is persisted. */
+    fun testBootstrapFailureRemovesPartialRestore() = runBlocking {
+        val replicationTask = newTask()
+        val localNodeId = clusterService.state().nodes.localNodeId
+
+        // The follower index is deliberately absent from the routing table, otherwise the task treats this
+        // as a resume and skips the restore entirely.
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(metadataWithAssignedIndexTask(localNodeId))
+                .routingTable(RoutingTable.builder()
+                        .addAsNew(storeIndexMetadata())
+                        .build())
+                .putCustom(RestoreInProgress.TYPE, restoreEntry(RestoreInProgress.State.INIT))
+                .build())
+
+        val job = this.launch { replicationTask.execute(this, InitialState) }
+        awaitTaskState(RestoreState)
+
+        // The restore created the follower index and then failed, which is what leaves the half restored
+        // index behind.
+        setState(clusterService, failedRestoreState())
+
+        withTimeout(30000) { job.join() }
+
+        assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
+        assertThat(deletedIndices).containsExactly(followerIndex)
+        assertThat(removedRetentionLeases)
+                .`as`("leader side retention leases taken during bootstrap must be released")
+                .isEqualTo(1)
+        assertThat(cleanupActions)
+                .`as`("leases go first: once the index is gone a retried _start can take the same lease ID")
+                .containsExactly("lease", "delete")
+
+        replicationTask.runCleanup()
+        assertThat(cleanupActions).`as`("cleanup() has nothing left to remove").containsExactly("lease", "delete")
+    }
+
+    /** An unreachable leader must not stop the delete that clears the RED index. */
+    fun testCancelRestoreDeletesWhenLeaderUnreachable() = runBlocking {
+        val replicationTask = newTask()
+        leaderUnreachable = true
+        replicationTask.cancelRestoreLeaseTimeoutMs = 100
+        runFailedRestore(replicationTask)
+        assertThat(deletedIndices).containsExactly(followerIndex)
+        assertThat(removedRetentionLeases).isEqualTo(0)
+    }
+
+    /** The restore can fail before the follower index exists; there is nothing to remove. */
+    fun testRestoreFailureWithoutFollowerIndexFails() = runBlocking {
+        runFailedRestore(newTask(), followerPresent = false)
+        assertThat(cleanupActions).isEmpty()
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** The index can disappear between the ownership check and the delete; the failure is still persisted. */
+    fun testCancelRestoreToleratesMissingFollowerIndex() = runBlocking {
+        followerIndexMissing = true
+        runFailedRestore(newTask())
+        assertThat(cleanupActions).containsExactly("lease", "delete")
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** A retry must not delete an index created under the follower name after the first attempt. */
+    fun testRestoreFailureKeepsIndexReplacedBetweenAttempts() = runBlocking {
+        val replicationTask = newTask()
+        replicationTask.cancelRestoreRetryDelayMs = 1
+        deleteFailures = 1
+        onDelete = {
+            onDelete = null
+            val replacement = IndexMetadata.builder(followerIndex).settings(settings(Version.CURRENT)
+                    .put(ReplicationPlugin.REPLICATED_INDEX_SETTING.key, "leader-index")
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "replaced-uuid")).numberOfShards(1).numberOfReplicas(0)
+            setState(clusterService, ClusterState.builder(clusterService.state())
+                    .metadata(Metadata.builder(clusterService.state().metadata).put(replacement)).build())
+        }
+        runFailedRestore(replicationTask)
+        assertThat(cleanupActions.count { it == "delete" }).isEqualTo(1)
+        assertThat(deletedIndices).isEmpty()
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** If persisting FAILED fails, the same failure is persisted again; the teardown doesn't run twice. */
+    fun testFailedPersistRetriesSameFailure() = runBlocking {
+        failNextFailedStateUpdate = true
+        runFailedRestore(newTask())
+        assertThat(cleanupActions.count { it == "delete" }).isEqualTo(1)
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** A failed delete is retried, and the leases are only removed once. */
+    fun testRestoreFailureRetriesDelete() = runBlocking {
+        val replicationTask = newTask()
+        replicationTask.cancelRestoreRetryDelayMs = 1
+        deleteFailures = 2
+        runFailedRestore(replicationTask)
+        assertThat(cleanupActions).containsExactly("lease", "delete", "delete", "delete")
+        assertThat(deletedIndices).containsExactly(followerIndex)
+        assertThat((currentTaskState as FailedState).errorMsg).isEqualTo("restore failed")
+    }
+
+    /** When every delete fails, FAILED is still persisted and tells the user how to clean up. */
+    fun testRestoreFailureReportsIndexItCouldNotRemove() = runBlocking {
+        val replicationTask = newTask()
+        replicationTask.cancelRestoreRetryDelayMs = 1
+        deleteFailures = IndexReplicationTask.CANCEL_RESTORE_DELETE_ATTEMPTS + 1
+        runFailedRestore(replicationTask)
+        assertThat(cleanupActions.count { it == "delete" }).isEqualTo(IndexReplicationTask.CANCEL_RESTORE_DELETE_ATTEMPTS)
+        assertThat(deletedIndices).isEmpty()
+        assertThat((currentTaskState as FailedState).errorMsg)
+                .startsWith("restore failed")
+                .contains("could not be removed; delete it, then retry _start")
+    }
+
+    /** _stop or a reassignment during the teardown must not persist FAILED; cleanup() takes over. */
+    fun testCancelDuringRestoreTeardownDoesNotPersistFailure() = runBlocking {
+        val replicationTask = newTask()
+        replicationTask.cancelRestoreRetryDelayMs = 1
+        // Cancel while the last attempt is in flight, the one case the backoff delay doesn't already cover.
+        deleteFailures = IndexReplicationTask.CANCEL_RESTORE_DELETE_ATTEMPTS - 1
+        deleteHangs = true
+        setState(clusterService, failedRestoreState())
+        val job = this.launch { replicationTask.execute(this, RestoreState) }
+        withTimeout(10000) {
+            while (cleanupActions.count { it == "delete" } < IndexReplicationTask.CANCEL_RESTORE_DELETE_ATTEMPTS) delay(10)
+        }
+        job.cancel()
+        job.join()
+        assertThat(currentTaskState).isNotInstanceOf(FailedState::class.java)
+    }
+
+    /** A new task for the index on this node (a retried _start) is not ours; its restore must survive. */
+    fun testCleanupKeepsRestoreOfNewTaskOnSameNode() = runBlocking {
+        val replicationTask = newTask(allocationId = 2)
+        val localNodeId = clusterService.state().nodes.localNodeId
+        val followerMetadata = Metadata.builder(metadataWithAssignedIndexTask(localNodeId)).put(followerIndexMetadata()).build()
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(followerMetadata)
+                .routingTable(RoutingTable.builder().addAsNew(storeIndexMetadata())
+                        .addAsNew(followerMetadata.index(followerIndex)).build())
+                .putCustom(RestoreInProgress.TYPE, restoreEntry(RestoreInProgress.State.INIT))
+                .build())
+        val job = this.launch { replicationTask.execute(this, RestoreState) }
+        delay(100)
+        job.cancel()
+
+        replicationTask.runCleanup()
+
+        assertThat(deletedIndices).isEmpty()
+    }
+
+    /** Setup can fail before execute() sets the task state; cleanup() must still run safely. */
+    fun testCleanupBeforeExecuteDoesNotThrow() = runBlocking {
+        newTask().runCleanup()
+        assertThat(deletedIndices).isEmpty()
+    }
+
+    /** The same, while this node is the one tracking the task: there is no restore to remove. */
+    fun testCleanupBeforeExecuteWhileTrackingKeepsFollowerIndex() = runBlocking {
+        val replicationTask = newTask()
+        val metadata = Metadata.builder(metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId))
+                .put(followerIndexMetadata())
+                .build()
+        setState(clusterService, ClusterState.builder(clusterService.state()).metadata(metadata).build())
+        assertThat(replicationTask.isTrackingTaskForIndex()).isTrue()
+
+        replicationTask.runCleanup()
+
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** A vanished restore entry with a primary that failed to restore is torn down. */
+    fun testVanishedRestoreWithFailedPrimaryRemovesPartialRestore() = runBlocking {
+        failureAfterRestoreEntryVanishes { snapshotPrimary(it) }
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** Validation also fails while a restored primary relocates; that index must not be removed. */
+    fun testVanishedRestoreWithRelocatingPrimaryKeepsFollowerIndex() = runBlocking {
+        failureAfterRestoreEntryVanishes {
+            TestShardRouting.newShardRouting(it, clusterService.state().nodes.localNodeId, "other-node", true,
+                    ShardRoutingState.RELOCATING)
+        }
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** A primary lost after the restore completed recovers from its own store; that index must not be removed. */
+    fun testVanishedRestoreWithLostRestoredPrimaryKeepsFollowerIndex() = runBlocking {
+        failureAfterRestoreEntryVanishes {
+            ShardRouting.newUnassigned(it, true, RecoverySource.ExistingStoreRecoverySource.INSTANCE,
+                    UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, "node left"))
+        }
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** A vanished restore entry with no follower index in the routing table fails with nothing to remove. */
+    fun testVanishedRestoreWithoutFollowerIndexFails() = runBlocking {
+        failureAfterRestoreEntryVanishes(primary = null)
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** Runs a task from RESTORING after the restore entry is gone, with the follower primary routed as [primary]. */
+    private suspend fun failureAfterRestoreEntryVanishes(primary: ((ShardId) -> ShardRouting)?): FailedState {
+        val replicationTask = newTask()
+        // A primary recovery is in flight, so doesValidIndexExists() fails whatever the routing says.
+        primaryRecovering = true
+        setState(clusterService, followerState(primary))
+        withTimeout(30000) { replicationTask.execute(this, RestoreState) }
+        return currentTaskState as FailedState
+    }
+
+    /** INIT with our restore still running waits for it instead of resuming onto it or starting another. */
+    fun testInitWithRestoreInProgressWaitsForIt() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({ snapshotPrimary(it) }, RestoreInProgress.State.INIT))
+        val job = this.launch { replicationTask.execute(this, InitialState) }
+        awaitTaskState(RestoreState)
+        job.cancel()
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** INIT over a restore that failed (a reassigned task, or a failed teardown) removes it and fails. */
+    fun testInitWithPartialRestoreRemovesIt() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({ snapshotPrimary(it) }))
+        withTimeout(30000) { replicationTask.execute(this, InitialState) }
+        assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** INIT over a follower index whose primaries have started is a resume. */
+    fun testInitWithStartedFollowerIndexResumes() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({
+            TestShardRouting.newShardRouting(it, clusterService.state().nodes.localNodeId, true, ShardRoutingState.STARTED)
+        }))
+        val job = this.launch { replicationTask.execute(this, InitialState) }
+        // It moves on past INIT_FOLLOW quickly, so wait for any state on the resume path.
+        val resumed = setOf(ReplicationState.INIT_FOLLOW, ReplicationState.FOLLOWING, ReplicationState.MONITORING)
+        withTimeout(10000) { while (currentTaskState.state !in resumed) delay(10) }
+        job.cancel()
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** cleanup() removes a failed restore that left no RESTORING state, such as a failure in INIT. */
+    fun testCleanupRemovesPartialRestoreWithoutRestoringState() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({ snapshotPrimary(it) }))
+        replicationTask.runCleanup()
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** A partial restore is removed by the task that owns it, not by a stale or replaced one. */
+    fun testCleanupOfOtherTaskKeepsPartialRestore() = runBlocking {
+        val replicationTask = newTask(allocationId = 2)
+        setState(clusterService, followerState({ snapshotPrimary(it) }))
+        replicationTask.runCleanup()
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** A healthy restore whose primaries are still waiting to be allocated is not a partial restore. */
+    fun testCleanupKeepsRestoreStillInProgress() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({ snapshotPrimary(it) }, RestoreInProgress.State.INIT))
+        replicationTask.runCleanup()
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** A primary still initializing from the snapshot is not torn down. */
+    fun testCleanupKeepsPrimaryStillRecovering() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({
+            snapshotPrimary(it).initialize(clusterService.state().nodes.localNodeId, null, 0)
+        }))
+        replicationTask.runCleanup()
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** Only a restore from our leader's repository is ours to undo. */
+    fun testCleanupKeepsIndexRestoredFromAnotherRepository() = runBlocking {
+        val replicationTask = newTask()
+        setState(clusterService, followerState({ snapshotPrimary(it, repository = "user-repository") }))
+        replicationTask.runCleanup()
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** A failure after the restore completed must never delete the follower index. */
+    fun testCleanupKeepsFollowerIndexOnFailureAfterRestore() = runBlocking {
+        runFailedTaskThenCleanup(FailedState(emptyMap(), "shard task failed"))
+        assertThat(deletedIndices).isEmpty()
+    }
+
+    /** An index that took the follower's name before the restore ran is not ours to delete. */
+    fun testRestoreFailureKeepsIndexNotCreatedByReplication() = runBlocking {
+        runFailedRestore(newTask(), replicated = false)
+        assertThat(cleanupActions).isEmpty()
+        assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
+    }
+
+    /** _stop strips the replicated setting before cancelling the task, so a cancel in RESTORING must not need it. */
+    fun testStopDuringRestoreRemovesPartialRestore() = runBlocking {
+        val replicationTask = newTask()
+        val localNodeId = clusterService.state().nodes.localNodeId
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(metadataWithAssignedIndexTask(localNodeId))
+                .routingTable(RoutingTable.builder().addAsNew(storeIndexMetadata()).build())
+                .putCustom(RestoreInProgress.TYPE, restoreEntry(RestoreInProgress.State.INIT))
+                .build())
+
+        val job = this.launch { replicationTask.execute(this, InitialState) }
+        awaitTaskState(RestoreState)
+
+        // The restore is still running and _stop has already stripped the setting.
+        val followerMetadata = Metadata.builder(metadataWithAssignedIndexTask(localNodeId))
+                .put(followerIndexMetadata(replicated = false))
+                .build()
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(followerMetadata)
+                .routingTable(RoutingTable.builder()
+                        .addAsNew(storeIndexMetadata())
+                        .addAsNew(followerMetadata.index(followerIndex))
+                        .build())
+                .build())
+        job.cancel()
+
+        replicationTask.runCleanup()
+
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** The restore call can fail after our restore started; that restore is removed before FAILED. */
+    fun testRestoreCallFailureRemovesPartialRestore() = runBlocking {
+        restoreCallFailsLeaving { followerState({ snapshotPrimary(it) }, RestoreInProgress.State.INIT) }
+        assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** Our restore can also have failed and been cleaned up by the time the call returns. */
+    fun testRestoreCallFailureRemovesRestoreThatAlreadyFailed() = runBlocking {
+        restoreCallFailsLeaving { followerState({ snapshotPrimary(it) }) }
+        assertThat(deletedIndices).containsExactly(followerIndex)
+    }
+
+    /** The call also fails when another index took the name first, even one carrying the replicated setting. */
+    fun testRestoreCallFailureKeepsIndexItDidNotRestore() = runBlocking {
+        restoreCallFailsLeaving { followerState({
+            TestShardRouting.newShardRouting(it, clusterService.state().nodes.localNodeId, true, ShardRoutingState.STARTED)
+        }) }
+        assertThat(currentTaskState).isInstanceOf(FailedState::class.java)
+        assertThat(cleanupActions).isEmpty()
+    }
+
+    /** Starts a bootstrap whose restore call fails after the cluster state becomes [after]. */
+    private suspend fun restoreCallFailsLeaving(after: () -> ClusterState) {
+        val replicationTask = newTask()
+        restoreFails = true
+        onRestoreCall = { setState(clusterService, after()) }
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId))
+                .routingTable(RoutingTable.builder().addAsNew(storeIndexMetadata()).build())
+                .build())
+        withTimeout(30000) { replicationTask.execute(this, InitialState) }
+    }
+
+    private suspend fun runFailedTaskThenCleanup(initialState: FailedState) {
+        val replicationTask = newTask()
+        val followerMetadata = Metadata.builder(metadataWithAssignedIndexTask(clusterService.state().nodes.localNodeId))
+                .put(followerIndexMetadata()).build()
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(followerMetadata)
+                .routingTable(RoutingTable.builder().addAsNew(storeIndexMetadata())
+                        .addAsNew(followerMetadata.index(followerIndex)).build())
+                .build())
+
+        withTimeout(30000) { replicationTask.execute(this, initialState) }
+        replicationTask.runCleanup()
+    }
+
+    /** Runs [task] from RESTORING into a restore entry that has failed. */
+    private suspend fun runFailedRestore(task: IndexReplicationTask, replicated: Boolean = true,
+                                         followerPresent: Boolean = true) {
+        setState(clusterService, failedRestoreState(replicated, followerPresent))
+        withTimeout(30000) { task.execute(this, RestoreState) }
+    }
+
+    private fun failedRestoreState(replicated: Boolean = true, followerPresent: Boolean = true): ClusterState {
+        val localNodeId = clusterService.state().nodes.localNodeId
+        val metadata = Metadata.builder(metadataWithAssignedIndexTask(localNodeId))
+        if (followerPresent) metadata.put(followerIndexMetadata(replicated))
+        val followerMetadata = metadata.build()
+        val routing = RoutingTable.builder().addAsNew(storeIndexMetadata())
+        if (followerPresent) routing.addAsNew(followerMetadata.index(followerIndex))
+        val failedShard = ShardId(Index(followerIndex, "_na_"), 0)
+        return ClusterState.builder(clusterService.state())
+                .metadata(followerMetadata)
+                .routingTable(routing.build())
+                .putCustom(RestoreInProgress.TYPE, RestoreInProgress.Builder()
+                        .add(RestoreInProgress.Entry("restoreUUID", ourSnapshot(), RestoreInProgress.State.FAILURE,
+                                listOf(followerIndex), mapOf(failedShard to RestoreInProgress.ShardRestoreStatus(localNodeId,
+                                        RestoreInProgress.State.FAILURE, "restore failed"))))
+                        .build())
+                .build()
+    }
+
+    /** The follower index with its one primary routed as [primary] (absent if null), plus an optional restore entry. */
+    private fun followerState(primary: ((ShardId) -> ShardRouting)?, restore: RestoreInProgress.State? = null): ClusterState {
+        val localNodeId = clusterService.state().nodes.localNodeId
+        val followerMetadata = Metadata.builder(metadataWithAssignedIndexTask(localNodeId)).put(followerIndexMetadata()).build()
+        val routing = RoutingTable.builder().addAsNew(storeIndexMetadata())
+        if (primary != null) {
+            val index = followerMetadata.index(followerIndex).index
+            routing.add(IndexRoutingTable.builder(index).addShard(primary(ShardId(index, 0))))
+        }
+        return ClusterState.builder(clusterService.state())
+                .metadata(followerMetadata)
+                .routingTable(routing.build())
+                .putCustom(RestoreInProgress.TYPE,
+                        if (restore == null) RestoreInProgress.Builder().build() else restoreEntry(restore))
+                .build()
+    }
+
+    private fun restoreEntry(state: RestoreInProgress.State): RestoreInProgress = RestoreInProgress.Builder()
+            .add(RestoreInProgress.Entry("restoreUUID", ourSnapshot(), state, listOf(followerIndex), null))
+            .build()
+
+    private fun ourSnapshot() = Snapshot("$REMOTE_REPOSITORY_PREFIX$connectionName", SnapshotId("snapshotName", "snapshotUUID"))
+
+    /** An unassigned primary that has not started since being restored from [repository]. */
+    private fun snapshotPrimary(shardId: ShardId, repository: String = "$REMOTE_REPOSITORY_PREFIX$connectionName") =
+            ShardRouting.newUnassigned(shardId, true,
+                    RecoverySource.SnapshotRecoverySource("restoreUUID", Snapshot(repository, SnapshotId("snapshotName", "snapshotUUID")),
+                            Version.CURRENT, IndexId("leader-index", "leaderIndexUUID")),
+                    UnassignedInfo(UnassignedInfo.Reason.NEW_INDEX_RESTORED, "restore"))
+
+    private suspend fun newTask(allocationId: Long = 1): IndexReplicationTask {
+        val replicationTask: IndexReplicationTask = spy(createIndexReplicationTask())
+        replicationTask.setPersistent(Mockito.mock(TaskManager::class.java), allocationId)
+        val rc = ReplicationContext(followerIndex)
+        replicationTask.setReplicationMetadata(ReplicationMetadata(connectionName, ReplicationStoreMetadataType.INDEX.name,
+                ReplicationOverallState.RUNNING.name, "reason", rc, rc, Settings.EMPTY))
+        return replicationTask
+    }
+
+    /** Follower index as the restore creates it: [replicated] controls the setting the restore adds. */
+    private fun followerIndexMetadata(replicated: Boolean = true): IndexMetadata.Builder {
+        val settings = settings(Version.CURRENT)
+        if (replicated) settings.put(ReplicationPlugin.REPLICATED_INDEX_SETTING.key, "leader-index")
+        return IndexMetadata.builder(followerIndex).settings(settings).numberOfShards(1).numberOfReplicas(0)
+    }
+
+    /** Polls without blocking the thread: the task runs on the same runBlocking dispatcher. */
+    private suspend fun awaitTaskState(expected: IndexReplicationState) {
+        withTimeout(10000) {
+            while (currentTaskState != expected) delay(50)
+        }
+    }
+
+    /**
+     * The mirror of the test above: once the restore has finished, cleanup() must leave the follower index
+     * alone. Deleting it here would destroy a live replicated index.
+     */
+    fun testCleanupKeepsFollowerIndexAfterRestoreCompletes() = runBlocking {
+        val replicationTask: IndexReplicationTask = spy(createIndexReplicationTask())
+        replicationTask.setPersistent(Mockito.mock(TaskManager::class.java))
+        val rc = ReplicationContext(followerIndex)
+        replicationTask.setReplicationMetadata(ReplicationMetadata(connectionName, ReplicationStoreMetadataType.INDEX.name,
+                ReplicationOverallState.RUNNING.name, "reason", rc, rc, Settings.EMPTY))
+
+        val snapshot = Snapshot("$REMOTE_REPOSITORY_PREFIX$connectionName", SnapshotId("snapshotName", "snapshotUUID"))
+        val localNodeId = clusterService.state().nodes.localNodeId
+
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(metadataWithAssignedIndexTask(localNodeId))
+                .routingTable(RoutingTable.builder()
+                        .addAsNew(storeIndexMetadata())
+                        .build())
+                .putCustom(RestoreInProgress.TYPE, RestoreInProgress.Builder()
+                        .add(RestoreInProgress.Entry("restoreUUID", snapshot, RestoreInProgress.State.INIT,
+                                listOf(followerIndex), null))
+                        .build())
+                .build())
+
+        val job = this.launch { replicationTask.execute(this, InitialState) }
+        awaitTaskState(RestoreState)
+
+        // Restore finished: the entry is gone from cluster state and the follower index is in place.
+        val followerMetadata = Metadata.builder(metadataWithAssignedIndexTask(localNodeId))
+                .put(followerIndexMetadata())
+                .build()
+        setState(clusterService, ClusterState.builder(clusterService.state())
+                .metadata(followerMetadata)
+                .routingTable(RoutingTable.builder()
+                        .addAsNew(storeIndexMetadata())
+                        .addAsNew(followerMetadata.index(followerIndex))
+                        .build())
+                .putCustom(RestoreInProgress.TYPE, RestoreInProgress.Builder().build())
+                .build())
+
+        awaitTaskState(MonitoringState)
+        job.cancel()
+
+        replicationTask.runCleanup()
+
+        assertThat(deletedIndices)
+                .`as`("a fully restored follower index must never be removed by cleanup()")
+                .isEmpty()
+    }
+
+    /** Metadata carrying an index replication task for [followerIndex] assigned to this node. */
+    private fun metadataWithAssignedIndexTask(localNodeId: String): Metadata {
+        val tasks = PersistentTasksCustomMetadata.builder()
+        tasks.addTask<PersistentTaskParams>("replication:index:$followerIndex", IndexReplicationExecutor.TASK_NAME,
+                IndexReplicationParams(connectionName, Index(followerIndex, "0"), followerIndex),
+                PersistentTasksCustomMetadata.Assignment(localNodeId, "assigned to this node"))
+        return Metadata.builder()
+                .put(IndexMetadata.builder(storeIndexMetadata()))
+                .putCustom(PersistentTasksCustomMetadata.TYPE, tasks.build())
+                .build()
+    }
+
+    private fun storeIndexMetadata(): IndexMetadata =
+            IndexMetadata.builder(REPLICATION_CONFIG_SYSTEM_INDEX).settings(settings(Version.CURRENT))
+                    .numberOfShards(1).numberOfReplicas(0).build()
+
     private fun createIndexReplicationTask(client: NoOpClient = NoOpClient("testName")) : IndexReplicationTask {
+        deletedIndices.clear()
+        cleanupActions.clear()
+        // awaitTaskState() polls this, so a value left by the previous test would satisfy it early.
+        currentTaskState = InitialState
+        restoreFails = false
+        primaryRecovering = false
+        leaderUnreachable = false
+        followerIndexMissing = false
+        deleteFailures = 0
+        deleteHangs = false
+        failNextFailedStateUpdate = false
+        onRestoreCall = null
+        onDelete = null
+        removedRetentionLeases = 0
         var threadPool = TestThreadPool("IndexReplicationTask")
         //Hack Alert : Though it is meant to force rejection , this is to make overallTaskScope not null
         threadPool.startForcingRejections()
-        clusterService = ClusterServiceUtils.createClusterService(threadPool)
+        // cleanup() reads REPLICATION_REPLICATE_INDEX_DELETION, which throws unless it is registered.
+        val clusterSettings = ClusterSettings(Settings.EMPTY,
+                ClusterSettings.BUILT_IN_CLUSTER_SETTINGS + ReplicationPlugin.REPLICATION_REPLICATE_INDEX_DELETION)
+        val localNode = DiscoveryNode("node", buildNewFakeTransportAddress(), emptyMap(),
+                DiscoveryNodeRole.BUILT_IN_ROLES, Version.CURRENT)
+        clusterService = ClusterServiceUtils.createClusterService(threadPool, localNode, clusterSettings)
         val settingsModule = Mockito.mock(SettingsModule::class.java)
         val spyClient = Mockito.spy<NoOpClient>(client)
 
