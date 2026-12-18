@@ -16,6 +16,8 @@ import org.opensearch.replication.metadata.ReplicationMetadataManager
 import org.opensearch.replication.metadata.ReplicationOverallState
 import org.opensearch.replication.metadata.state.REPLICATION_LAST_KNOWN_OVERALL_STATE
 import org.opensearch.replication.metadata.state.getReplicationStateParamsForIndex
+import org.opensearch.replication.util.NO_REMOTE_CLUSTER_CLIENT_NODE
+import org.opensearch.replication.util.REPLICATION_CONTROL_TASK_NODE_FILTER
 import org.opensearch.replication.util.persistentTasksService
 import org.apache.logging.log4j.LogManager
 import org.opensearch.transport.client.Client
@@ -25,6 +27,7 @@ import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.SettingsModule
 import org.opensearch.persistent.AllocatedPersistentTask
 import org.opensearch.persistent.PersistentTaskState
+import org.opensearch.persistent.PersistentTasksCustomMetadata.Assignment
 import org.opensearch.persistent.PersistentTasksCustomMetadata.PersistentTask
 import org.opensearch.persistent.PersistentTasksExecutor
 import org.opensearch.core.tasks.TaskId
@@ -51,6 +54,17 @@ class IndexReplicationExecutor(executor: String, private val clusterService: Clu
             throw IllegalArgumentException("Replication state for index:${params.followerIndexName} should be RUNNING, " +
                     "but was:${replicationStateParams[REPLICATION_LAST_KNOWN_OVERALL_STATE]}")
         }
+    }
+
+    /**
+     * The index replication task opens a remote cluster client to the leader, so it can only run on a
+     * node holding the remote_cluster_client role. The default implementation selects any data node,
+     * which includes search-only nodes that can never hold that role.
+     */
+    override fun getAssignment(params: IndexReplicationParams, clusterState: ClusterState): Assignment {
+        val node = selectLeastLoadedNode(clusterState, REPLICATION_CONTROL_TASK_NODE_FILTER)
+                ?: return NO_REMOTE_CLUSTER_CLIENT_NODE
+        return Assignment(node.id, "")
     }
 
     override fun nodeOperation(task: AllocatedPersistentTask, params: IndexReplicationParams,
