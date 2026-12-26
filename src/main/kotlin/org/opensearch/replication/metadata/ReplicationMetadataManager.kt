@@ -34,8 +34,12 @@ import org.opensearch.commons.utils.OpenForTesting
 @Singleton
 @OpenForTesting
 //ToDo : Debug why OpenForTesting is not working properly
+/**
+ * Reads and writes the replication metadata. Its own requests, on the metadata store and on the replication state in
+ * the cluster state, run as the plugin subject through [pluginClient].
+ */
 open class ReplicationMetadataManager constructor(private val clusterService: ClusterService,
-                                             private val client: Client,
+                                             private val pluginClient: Client,
                                              private val replicaionMetadataStore: ReplicationMetadataStore) {
 
     companion object {
@@ -213,7 +217,7 @@ open class ReplicationMetadataManager constructor(private val clusterService: Cl
         val updateReplicationStateDetailsRequest = UpdateReplicationStateDetailsRequest(indexName, replicationStateParamMap,
                 updateType)
         executeAndWrapExceptionIfAny({
-            client.suspendExecute(UpdateReplicationStateAction.INSTANCE, updateReplicationStateDetailsRequest, defaultContext = true)
+            pluginClient.suspendExecute(UpdateReplicationStateAction.INSTANCE, updateReplicationStateDetailsRequest)
         }, log, "Error updating replicaiton metadata")
     }
 

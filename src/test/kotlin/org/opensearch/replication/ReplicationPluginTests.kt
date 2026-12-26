@@ -57,6 +57,9 @@ class ReplicationPluginTests : OpenSearchTestCase() {
                 val clientField = ReplicationPlugin::class.java.getDeclaredField("pluginClient")
                 clientField.isAccessible = true
                 assertSame("the store uses the client that receives the subject", clientField.get(plugin), store.pluginClient)
+                val managerClientField = ReplicationMetadataManager::class.java.getDeclaredField("pluginClient")
+                managerClientField.isAccessible = true
+                assertSame("the manager uses the client that receives the subject", clientField.get(plugin), managerClientField.get(manager))
                 val subject = Mockito.mock(PluginSubject::class.java)
 
                 plugin.assignSubject(subject)

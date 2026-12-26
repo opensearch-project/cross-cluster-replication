@@ -254,7 +254,7 @@ internal class ReplicationPlugin : Plugin(), ActionPlugin, PersistentTaskPlugin,
         this.pluginClient = PluginClient(client)
         this.threadPool = threadPool
         this.clusterService = clusterService
-        this.replicationMetadataManager = ReplicationMetadataManager(clusterService, client,
+        this.replicationMetadataManager = ReplicationMetadataManager(clusterService, pluginClient,
                 ReplicationMetadataStore(pluginClient, clusterService, xContentRegistry))
         this.replicationSettings = ReplicationSettings(clusterService)
         return listOf(RemoteClusterRepositoriesService(repositoriesService, clusterService), replicationMetadataManager, replicationSettings, followerClusterStats)
