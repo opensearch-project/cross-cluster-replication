@@ -175,8 +175,15 @@ class TransportUpdateMetadataAction @Inject constructor(
             for (index in concreteIndices) {
                 when (action.actionType()) {
                     AliasActions.Type.ADD -> for (alias in concreteAliases(action,clusterState.metadata(), index.name)) {
-                        finalActions.add(AliasAction.Add(index.name, alias, action.filter(), action.indexRouting(),
-                                action.searchRouting(), action.writeIndex(), action.isHidden))
+                        finalActions.add(
+                            AliasAction.Add.builder(index.name, alias)
+                                .filter(action.filter())
+                                .indexRouting(action.indexRouting())
+                                .searchRouting(action.searchRouting())
+                                .writeIndex(action.writeIndex())
+                                .isHidden(action.isHidden)
+                                .build()
+                        )
                     }
                     AliasActions.Type.REMOVE -> for (alias in concreteAliases(action, clusterState.metadata(), index.name)) {
                         finalActions.add(AliasAction.Remove(index.name, alias, action.mustExist()))
