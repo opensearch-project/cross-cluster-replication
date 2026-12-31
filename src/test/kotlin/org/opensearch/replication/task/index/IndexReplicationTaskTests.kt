@@ -16,6 +16,7 @@ import com.nhaarman.mockitokotlin2.any
 import com.nhaarman.mockitokotlin2.doAnswer
 import com.nhaarman.mockitokotlin2.spy
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -87,6 +88,7 @@ import org.opensearch.test.ClusterServiceUtils
 import org.opensearch.test.ClusterServiceUtils.setState
 import org.opensearch.test.OpenSearchTestCase
 import org.opensearch.threadpool.TestThreadPool
+import org.opensearch.threadpool.ThreadPool
 import org.opensearch.transport.RemoteTransportException
 import java.util.*
 import java.util.concurrent.TimeUnit
@@ -990,7 +992,10 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
             IndexMetadata.builder(REPLICATION_CONFIG_SYSTEM_INDEX).settings(settings(Version.CURRENT))
                     .numberOfShards(1).numberOfReplicas(0).build()
 
-    private fun createIndexReplicationTask(client: NoOpClient = NoOpClient("testName")) : IndexReplicationTask {
+    private fun createIndexReplicationTask(
+        client: NoOpClient = NoOpClient("testName"),
+        beforeCreate: (ThreadPool) -> Unit = {}
+    ) : IndexReplicationTask {
         deletedIndices.clear()
         cleanupActions.clear()
         // awaitTaskState() polls this, so a value left by the previous test would satisfy it early.
@@ -1039,11 +1044,26 @@ class IndexReplicationTaskTests : OpenSearchTestCase()  {
         replicationSettings.metadataSyncInterval = TimeValue(100, TimeUnit.MILLISECONDS)
         replicationSettings.leaderTranslogGenerationThresholdSize = leaderTranslogGenerationThresholdSize
         val cso = ClusterStateObserver(clusterService, logger, threadPool.threadContext)
+        beforeCreate(threadPool)
         val indexReplicationTask = IndexReplicationTask(1, "type", "action", "description" , EMPTY_TASK_ID,
                 ReplicationPlugin.REPLICATION_EXECUTOR_NAME_FOLLOWER, clusterService , threadPool, spyClient, IndexReplicationParams(connectionName, Index(followerIndex, "0"), followerIndex),
                 persist, replicationMetadataManager, replicationSettings, settingsModule,cso)
 
         return indexReplicationTask
+    }
+
+    fun testTaskCoroutinesDoNotRunInTheContextOfTheThreadThatCreatedTheTask() {
+        var taskThreadPool: ThreadPool? = null
+        val task = createIndexReplicationTask { pool ->
+            taskThreadPool = pool
+            pool.threadContext.putTransient("identity", "creator")
+        }
+        val scopeField = CrossClusterReplicationTask::class.java.getDeclaredField("overallTaskScope")
+        scopeField.isAccessible = true
+        val scope = scopeField.get(task) as CoroutineScope
+        var seen: String? = "unset"
+        runBlocking { scope.launch(Dispatchers.Unconfined) { seen = taskThreadPool!!.threadContext.getTransient("identity") }.join() }
+        assertNull(seen)
     }
 
     fun testConditionallyOpenIndex() = runBlocking {
