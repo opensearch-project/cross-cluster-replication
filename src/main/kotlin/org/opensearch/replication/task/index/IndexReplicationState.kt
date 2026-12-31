@@ -134,16 +134,16 @@ data class FailedState(val failedShards: Map<ShardId, PersistentTask<ShardReplic
     : IndexReplicationState(ReplicationState.FAILED) {
     constructor(inp: StreamInput) : this(
         inp.readMap(::ShardId, ::PersistentTask),
-        // errorMsg was added to the FailedState wire format by the CCR bulk feature.
-        // Read it only if the sending node's version wrote it (3.7+).
-        if (inp.version.onOrAfter(Version.V_3_7_0)) inp.readString() else "")
+        // errorMsg was added to the FailedState wire format in 3.8.0; 3.7 and earlier never send it.
+        // Read it only if the sending node's version wrote it (3.8+).
+        if (inp.version.onOrAfter(Version.V_3_8_0)) inp.readString() else "")
 
     override fun writeTo(out: StreamOutput) {
         super.writeTo(out)
         out.writeMap(failedShards, { o, k -> k.writeTo(o) }, { o, v -> v.writeTo(o) })
-        // errorMsg was added to the FailedState wire format by the CCR bulk feature.
-        // Write it only if the receiving node's version understands it (3.7+).
-        if (out.version.onOrAfter(Version.V_3_7_0)) {
+        // errorMsg was added to the FailedState wire format in 3.8.0; 3.7 and earlier don't read it.
+        // Write it only if the receiving node's version understands it (3.8+).
+        if (out.version.onOrAfter(Version.V_3_8_0)) {
             out.writeString(errorMsg)
         }
     }
