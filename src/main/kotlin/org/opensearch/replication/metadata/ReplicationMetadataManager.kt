@@ -22,6 +22,7 @@ import org.opensearch.replication.util.suspendExecute
 import org.opensearch.commons.authuser.User
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
+import kotlin.coroutines.cancellation.CancellationException
 import org.opensearch.OpenSearchException
 import org.opensearch.ResourceNotFoundException
 import org.opensearch.action.DocWriteResponse
@@ -220,6 +221,9 @@ open class ReplicationMetadataManager constructor(private val clusterService: Cl
     private suspend fun executeAndWrapExceptionIfAny(tryBlock: suspend () -> Any?, log: Logger, errorMessage: String): Any? {
         try {
             return tryBlock()
+        } catch (e: CancellationException) {
+            // A timeout or cancellation of the caller's coroutine, not a failure of the request
+            throw e
         } catch (e: OpenSearchException) {
             log.error("Encountered exception - ", e)
             throw e

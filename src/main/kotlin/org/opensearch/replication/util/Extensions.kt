@@ -25,6 +25,7 @@ import org.opensearch.core.action.ActionResponse
 import org.opensearch.action.ActionType
 import org.opensearch.action.index.IndexRequestBuilder
 import org.opensearch.action.index.IndexResponse
+import org.opensearch.action.support.ContextPreservingActionListener
 import org.opensearch.action.support.TransportActions
 import org.opensearch.transport.client.Client
 import org.opensearch.common.util.concurrent.ThreadContext
@@ -67,6 +68,23 @@ fun <T: ActionResponse>Client.execute(replMetadata: ReplicationMetadata, actionT
         return execute(actionType, actionRequest).actionGet(timeout)
     } finally {
         storedContext?.restore()
+    }
+}
+
+/**
+ * Sends [actionRequest] with the security context of [replMetadata], as the blocking variant above does, without
+ * waiting for the response. The caller's context is in place again when this returns and when [listener] runs.
+ */
+fun <T: ActionResponse>Client.execute(replMetadata: ReplicationMetadata, actionType: ActionType<T>,
+                                      actionRequest: ActionRequest, listener: ActionListener<T>) {
+    val threadContext = threadPool().threadContext
+    val callerListener = ContextPreservingActionListener.wrapPreservingContext(listener, threadContext)
+    val storedContext = threadContext.stashContext()
+    try {
+        SecurityContext.setBasedOnActions(replMetadata, actionType.name(), threadContext)
+        execute(actionType, actionRequest, callerListener)
+    } finally {
+        storedContext.restore()
     }
 }
 
